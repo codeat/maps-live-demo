@@ -68,8 +68,9 @@ aiohttp Server (server/main.py)
 ## 2. 功能特性
 
 - **多模型动态切换**：
-  - `models/gemini-3.8-live`（默认低延迟极速模式，`thinkingLevel: MINIMAL`）
-  - `models/gemini-3.8-live`（深度思考模式，`thinkingLevel: LOW`）
+  - `models/gemini-4-live`（默认极速低延迟模式，`thinkingLevel: MINIMAL`）
+  - `models/gemini-4-live`（深度思考模式，`thinkingLevel: LOW` + `NON_BLOCKING` 工具调用 + `interactionStatus` 状态机）
+  - `models/gemini-3.8-live` / `models/gemini-3.8-live-extended-thinking`（3.8 对照版）
   - `models/gemini-3.1-flash-live-preview`（经典低延迟模式）
 - **四路全双工打断（Barge-in）**：
   - **开口语音打断**：支持服务端高灵敏度 VAD (`START_SENSITIVITY_HIGH`) + 客户端 `250ms` 本地音频硬切，模型正在长篇播报时开口说话即可瞬间静音并切换至新指令。

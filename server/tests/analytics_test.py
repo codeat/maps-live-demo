@@ -221,6 +221,30 @@ def main():
             str(s_clean["totals"]["visits"]))
     assert_("T14 /.env 等 404 探测不进入 API 端点排行榜", "/.env" not in eps_clean and "/phpinfo.php" not in eps_clean)
 
+    # ---------------- T15 Gemini 4 Live 单端点按思考档位区分统计 ----------------
+    analytics.session_start(201, "203.0.113.5", UA_CHROME_MAC, v1)
+    analytics.session_set_model(201, "models/gemini-4-live", "MINIMAL")
+    analytics.session_bump(201, "user_turns", 1)
+    analytics.session_bump(201, "model_turns", 1)
+    analytics.session_end(201)
+
+    analytics.session_start(202, "198.51.100.9", UA_SAFARI_IPHONE, v2)
+    analytics.session_set_model(202, "models/gemini-4-live", "LOW")
+    analytics.session_bump(202, "user_turns", 2)
+    analytics.session_bump(202, "model_turns", 2)
+    analytics.session_end(202)
+
+    s_g4 = analytics.get_stats(days=30)
+    g4_models = {m["model"]: m for m in s_g4["by_model"]}
+    assert_("T15 Gemini 4 Live MINIMAL 与 LOW 在 by_model 中独立分组",
+            g4_models.get("models/gemini-4-live", {}).get("sessions") == 1 and
+            g4_models.get("models/gemini-4-live (thinking:LOW)", {}).get("sessions") == 1,
+            str(list(g4_models)))
+    g4_recent = {x["client_id"]: x["model_short"] for x in s_g4["recent_sessions"]}
+    assert_("T15 recent_sessions 中 Gemini 4 Live LOW 附带 (LOW) 档位标识",
+            g4_recent.get(201) == "gemini-4-live" and g4_recent.get(202) == "gemini-4-live (LOW)",
+            str(g4_recent))
+
     print(f"\n{passed} passed, {failed} failed")
     sys.exit(1 if failed else 0)
 

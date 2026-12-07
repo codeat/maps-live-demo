@@ -79,7 +79,7 @@
     </button>
   </div>
 
-  <!-- 次级独立控制与状态条 (起点选择 + Gemini 3.8/3.1 切换 + Live 状态) -->
+  <!-- 次级独立控制与状态条 (起点选择 + Gemini 4/3.8/3.1 切换 + Live 状态) -->
   <div class="panel-meta-bar">
     <div class="city-selector-wrap" title="选择当前所在城市 / 出发起点">
       <span class="meta-pin-icon">📍</span>
@@ -95,8 +95,10 @@
 
     <div class="model-selector-wrap" title="选择 Gemini Live 大模型">
       <select id="modelSelect" class="model-select" title="选择 Gemini Live 大模型">
-        <option value="models/gemini-3.8-live" selected>✨ 3.8 Live (低延迟)</option>
-        <option value="models/gemini-3.8-live-extended-thinking">🧠 3.8 Thinking (深度思考)</option>
+        <option value="models/gemini-4-live" selected>🚀 4.0 Live (极速低延迟)</option>
+        <option value="models/gemini-4-live#thinking">🧠 4.0 Thinking (深度思考)</option>
+        <option value="models/gemini-3.8-live">✨ 3.8 Live (对照版)</option>
+        <option value="models/gemini-3.8-live-extended-thinking">🧠 3.8 Thinking (对照版)</option>
         <option value="models/gemini-3.1-flash-live-preview">⚡ 3.1 Live (经典)</option>
       </select>
       <span class="model-arrow">▾</span>
@@ -176,12 +178,12 @@
     </button>
   </div>
 
-  <!-- Gemini 3.8/3.1 Live 智能对话框与按需工具调度遥测 -->
+  <!-- Gemini 4 / 3.8 / 3.1 Live 智能对话框与按需工具调度遥测 -->
   <div class="assistant-card" id="assistantCard">
     <div class="assistant-header">
       <div class="assistant-title">
         <span class="sparkle-icon">✨</span>
-        <span id="astHeaderModelName">Gemini 3.8 Live</span>
+        <span id="astHeaderModelName">Gemini 4 Live</span>
         <span id="stateDot" class="status-indicator" title="连接正常"></span>
       </div>
       <div class="assistant-tags">
@@ -198,7 +200,7 @@
       <!-- 推荐内容一键选项按键 (免打字直达) -->
       <div id="recOptionsConsole" class="rec-options-container hidden"></div>
       <div id="telemetryBox" class="telemetry-box hidden">
-        <div class="telemetry-header" id="astTelemetryHeader">⚡ Gemini 3.8 动态按需调度遥测 (On-Demand Dispatch)：</div>
+        <div class="telemetry-header" id="astTelemetryHeader">⚡ Gemini 4 Live 动态按需调度遥测 (On-Demand Dispatch)：</div>
         <div class="telemetry-row hidden" id="telNativeRow"><span class="tel-tag native">Native</span> <span class="tel-text" id="telNativeText">纯模型原生推理 (未调用外部搜索/地图/函数，零外部延迟)</span></div>
         <div class="telemetry-row hidden" id="telSearchRow"><span class="tel-tag search">Search</span> <span class="tel-text" id="telSearchText">--</span></div>
         <div class="telemetry-row hidden" id="telMapsRow"><span class="tel-tag maps">Maps</span> <span class="tel-text" id="telMapsText">--</span></div>
@@ -251,7 +253,9 @@
         </div>
         <div class="mob-model-wrap" title="手机端选择 Gemini Live 模型">
           <select id="mobModelSelect" class="mob-model-select" title="选择模型">
-            <option value="models/gemini-3.8-live" selected>✨ 3.8 Live</option>
+            <option value="models/gemini-4-live" selected>🚀 4.0 Live</option>
+            <option value="models/gemini-4-live#thinking">🧠 4.0 Think</option>
+            <option value="models/gemini-3.8-live">✨ 3.8 Live</option>
             <option value="models/gemini-3.8-live-extended-thinking">🧠 3.8 Think</option>
             <option value="models/gemini-3.1-flash-live-preview">⚡ 3.1 Live</option>
           </select>
@@ -298,7 +302,7 @@
               <div class="mob-sub-header">
                 <div class="mob-sub-badge">
                   <span class="sparkle-icon">✨</span>
-                  <span class="badge-brand" id="mobBrandBadge">Gemini 3.8 Live</span>
+                  <span class="badge-brand" id="mobBrandBadge">Gemini 4 Live</span>
                   <div class="mob-sub-wave" id="mobMapSoundWave" title="音频跳动指示">
                     <span class="bar b1"></span>
                     <span class="bar b2"></span>
@@ -408,7 +412,7 @@
                 <div class="wave-ring r3"></div>
                 <span class="aura-icon">✨</span>
               </div>
-              <div class="mob-soundwave-state" id="mobAssistantState">Gemini 3.8 Live 待命中 · 点击下方按钮说话</div>
+              <div class="mob-soundwave-state" id="mobAssistantState">Gemini 4 Live 待命中 · 点击下方按钮说话</div>
             </div>
 
             <!-- 手机助手对话记录流 -->
@@ -514,7 +518,7 @@
           <!-- 模式 A: AR 实景导航指示 (右镜) -->
           <div id="hudNavRightContent" class="hud-subview">
             <div class="hud-header">
-              <span class="hud-mono" id="hudNavModelLabel">GEMINI 3.8 LIVE · <b id="hudNavModeLabel">🚗 CAR HUD</b></span>
+              <span class="hud-mono" id="hudNavModelLabel">GEMINI 4 LIVE · <b id="hudNavModeLabel">🚗 CAR HUD</b></span>
               <span class="hud-clock" id="hudClock">12:00</span>
             </div>
 
@@ -536,13 +540,13 @@
               <div id="mapGlasses" class="hud-pip-canvas"></div>
             </div>
 
-            <div class="hud-subtitles" id="hudTranscript">Gemini 3.8 语音智能监听中…</div>
+            <div class="hud-subtitles" id="hudTranscript">Gemini 4 Live 语音智能监听中…</div>
           </div>
 
           <!-- 模式 B: AR 语音助手交互界面 (右镜 · 动态按需调度) -->
           <div id="hudChatRightContent" class="hud-subview hidden">
             <div class="hud-header">
-              <span class="hud-mono" id="hudHeaderModelLabel">GEMINI 3.8 · AR VOICE ASSISTANT</span>
+              <span class="hud-mono" id="hudHeaderModelLabel">GEMINI 4 LIVE · AR VOICE ASSISTANT</span>
               <span class="hud-clock">ACTIVE</span>
             </div>
 
@@ -606,8 +610,10 @@
         <span class="ast-logo-sparkle">✦</span>
         <div class="ast-model-selector-wrap" title="切换当前助手模型">
           <select id="astModelSelect" class="ast-model-select" title="切换当前助手模型">
-            <option value="models/gemini-3.8-live" selected>Gemini 3.8 Live (低延迟)</option>
-            <option value="models/gemini-3.8-live-extended-thinking">Gemini 3.8 Live Thinking (深度思考)</option>
+            <option value="models/gemini-4-live" selected>Gemini 4 Live (极速低延迟)</option>
+            <option value="models/gemini-4-live#thinking">Gemini 4 Live Thinking (深度思考)</option>
+            <option value="models/gemini-3.8-live">Gemini 3.8 Live (对照版)</option>
+            <option value="models/gemini-3.8-live-extended-thinking">Gemini 3.8 Live Thinking (对照版)</option>
             <option value="models/gemini-3.1-flash-live-preview">Gemini 3.1 Flash Live (经典)</option>
           </select>
           <span class="ast-model-arrow">▾</span>
@@ -706,7 +712,7 @@
 </div>
 
 <script src="/config"></script>
-<script src="/static/app.js?v=121"></script>
-<script src="/static/duplex.js?v=121"></script>
+<script src="/static/app.js?v=122"></script>
+<script src="/static/duplex.js?v=122"></script>
 </body>
 </html>

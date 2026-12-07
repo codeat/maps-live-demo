@@ -1045,6 +1045,83 @@ const MODEL_TEXT = "为您推荐两个打卡点：第一家是滨海湾花园，
         JSON.stringify(bk.seq("capacity", 5)) === JSON.stringify([5000, 10000, 20000, 40000, 60000]),
         "other=" + JSON.stringify(bk.seq("other", 6)) + " quota=" + JSON.stringify(bk.seq("quota", 5)) + " capacity=" + JSON.stringify(bk.seq("capacity", 5)));
     }
+
+    // T30 (v122): Gemini 4 Live 接入回归（双档单端点 + NON_BLOCKING 工具声明 + interactionStatus 与极速工具子轮保护）
+    {
+      // T30a: 模型注册表、buildModelTools 异步工具声明、switchModel 清句柄与 index.html 三端默认选中
+      const regStart = appSrc.indexOf("const MODEL_4_LIVE =");
+      const regEnd = appSrc.indexOf("function syncModelSelectUI()", regStart);
+      const regCtx = { console: { log() {}, warn() {} }, localStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); } } };
+      vm.createContext(regCtx);
+      const navToolDecl = slice("const FC = {", "function buildModelTools(");
+      const buildToolsFn = slice("function buildModelTools(", "function $(id)");
+      vm.runInContext(appSrc.slice(regStart, regEnd) + "\n" + navToolDecl + "\n" + buildToolsFn + "\nthis.__reg = { MODEL_4_LIVE, MODEL_4_THINKING, AVAILABLE_MODELS, activeModel, getActiveModelObj, buildModelTools };", regCtx);
+      const R = regCtx.__reg;
+      const mFast = R.getActiveModelObj(R.MODEL_4_LIVE);
+      const mThink = R.getActiveModelObj(R.MODEL_4_THINKING);
+      const fastTools = R.buildModelTools(mFast);
+      const thinkTools = R.buildModelTools(mThink);
+      const fastDecl = fastTools.find(t => t.functionDeclarations).functionDeclarations[0];
+      const thinkDecl = thinkTools.find(t => t.functionDeclarations).functionDeclarations[0];
+      const selectedG4Count = (html.match(/<option value="models\/gemini-4-live" selected>/g) || []).length;
+      const g4ThinkCount = (html.match(/<option value="models\/gemini-4-live#thinking">/g) || []).length;
+      assert("T30a 默认模型为 Gemini 4 Live (MINIMAL)，Thinking 档映射至单端点 models/gemini-4-live + LOW + NON_BLOCKING",
+        R.activeModel === "models/gemini-4-live" &&
+        mFast.apiModel === "models/gemini-4-live" && mFast.thinkingLevel === "MINIMAL" && mFast.supportsMapsTool === false &&
+        mThink.apiModel === "models/gemini-4-live" && mThink.thinkingLevel === "LOW" && mThink.nonBlockingTools === true &&
+        !fastDecl.behavior && thinkDecl.behavior === "NON_BLOCKING" &&
+        selectedG4Count === 3 && g4ThinkCount === 3 &&
+        /function switchModel\(newModelId\) \{[\s\S]*?reconnectFresh\(false\);/.test(appSrc),
+        "selectedG4=" + selectedG4Count + " g4Think=" + g4ThinkCount + " thinkBehavior=" + thinkDecl.behavior);
+
+      // T30b: Thinking 模式 (NON_BLOCKING) interactionStatus="IN_PROGRESS" → "IDLE" 生命周期状态机
+      const hThink = makeHarness();
+      await hThink.D().start("console");
+      await hThink.serverMsg({ serverContent: { inputTranscription: { text: "带我去滨海湾金沙" } } });
+      await hThink.serverMsg({ serverContent: { outputTranscription: { text: "我正在为您规划前往滨海湾金沙的路线。" }, modelTurn: { parts: [{ inlineData: { data: hThink.pcm(400) } }] } } });
+      await hThink.serverMsg({ toolCall: { functionCalls: [{ id: "g4_think_1", name: "start_navigation", args: { destination: "滨海湾金沙", travel_mode: "DRIVING" } }] } });
+      const exitBeforeInProg = hThink.calls.exitNav;
+      hThink.advance(600); // 过渡播报已播完，扬声器暂时空闲
+      await hThink.serverMsg({ serverContent: { turnComplete: true, interactionStatus: "IN_PROGRESS" } });
+      hThink.advance(150); // 触发 tick()
+      assert("T30b Thinking 过渡语收到 turnComplete + interactionStatus=IN_PROGRESS 时保持 sceneLock/voiceTurnOpen/THINKING 不提前关轮",
+        hThink.g().sceneLock === true &&
+        hThink.D().voiceTurnOpen === true &&
+        hThink.D().interactionInProgress === true &&
+        hThink.D().state === hThink.D().S.THINKING,
+        "sceneLock=" + hThink.g().sceneLock + " voiceTurnOpen=" + hThink.D().voiceTurnOpen + " state=" + hThink.D().state);
+      await hThink.serverMsg({ serverContent: { outputTranscription: { text: "路线已为您规划好。" }, modelTurn: { parts: [{ inlineData: { data: hThink.pcm(400) } }] } } });
+      assert("T30b Thinking 最终回复到达时不误调 exitNavigation 关掉路线卡片",
+        hThink.calls.exitNav === exitBeforeInProg && hThink.g().activeDestination === "滨海湾金沙",
+        "exitNav=" + hThink.calls.exitNav + " before=" + exitBeforeInProg);
+      await hThink.serverMsg({ serverContent: { turnComplete: true, interactionStatus: "IDLE" } });
+      assert("T30b 收到 interactionStatus=IDLE 后完整解锁 sceneLock 与 voiceTurnOpen",
+        hThink.g().sceneLock === false && hThink.D().voiceTurnOpen === false && hThink.D().interactionInProgress === false);
+
+      // T30c: Fast 模式 (MINIMAL) toolCall 后 1ms 附带中间 turnComplete，绝不能导致 400ms 后的语音确认误关刚打开的路线卡片
+      const hFast = makeHarness();
+      await hFast.D().start("console");
+      await hFast.serverMsg({ serverContent: { inputTranscription: { text: "带我去松发肉骨茶" } } });
+      await hFast.serverMsg({ toolCall: { functionCalls: [{ id: "g4_fast_1", name: "start_navigation", args: { destination: "松发肉骨茶", travel_mode: "DRIVING" } }] } });
+      const exitBeforeFastSub = hFast.calls.exitNav;
+      hFast.advance(2);
+      await hFast.serverMsg({ serverContent: { generationComplete: true, turnComplete: true } });
+      assert("T30c Fast 模式 toolCall 后 2ms 到达的工具子轮 turnComplete 不提前解锁 sceneLock 或关闭 voiceTurnOpen",
+        hFast.g().sceneLock === true && hFast.D().voiceTurnOpen === true);
+      hFast.advance(400);
+      await hFast.serverMsg({ serverContent: { outputTranscription: { text: "好的，已经为您规划好去松发肉骨茶的路线。" }, modelTurn: { parts: [{ inlineData: { data: hFast.pcm(500) } }] } } });
+      assert("T30c Fast 模式 400ms 后到达的确认语音绝不误调 exitNavigation 关掉路线卡片",
+        hFast.calls.exitNav === exitBeforeFastSub && hFast.g().activeDestination === "松发肉骨茶",
+        "exitNav=" + hFast.calls.exitNav + " before=" + exitBeforeFastSub + " dest=" + hFast.g().activeDestination);
+      await hFast.serverMsg({ serverContent: { turnComplete: true } });
+      assert("T30c Fast 模式确认语音播完后最终 turnComplete 正常解锁",
+        hFast.g().sceneLock === false && hFast.D().voiceTurnOpen === false && hFast.D().interactionInProgress === false);
+
+      // T30d: main.py 代理对 IN_PROGRESS 与工具子轮 turnComplete 均不重复计 model_turns
+      assert("T30d main.py 识别 interactionStatus=IN_PROGRESS 与 awaiting_tool_followup 子轮 turnComplete",
+        /inter_status == "IN_PROGRESS"/.test(mainPy) &&
+        /elif awaiting_tool_followup and not inter_status:/.test(mainPy));
+    }
   }
 
   console.log("\n" + passed + " passed, " + failed + " failed");

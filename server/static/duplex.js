@@ -98,7 +98,7 @@
   const LABELS = {
     [S.OFF]:       { talk: "点击语音说话",
                      ast:  "正在收听 · 随时与 Gemini 自然对话",
-                     mob:  "Gemini 3.1 Live 待命中 · 点击下方按钮说话" },
+                     mob:  "Gemini 4 Live 待命中 · 点击下方按钮说话" },
     [S.LISTENING]: { talk: "🎙️ 麦克风常开 · 直接说话（再点一次关闭）",
                      ast:  "🎙️ 麦克风常开 · 直接说话，无需再按（再点一次关闭）",
                      mob:  "🎙️ 全双工收听中 · 直接说话，停顿即自动发送" },
@@ -132,6 +132,10 @@
     lastSpeakerBusyTs: 0,
     // 会话 / 轮次
     resumeHandle: null,
+    interactionInProgress: false,
+    toolSubTurnInProgress: false,
+    awaitingToolFollowupUntil: 0,
+    toolFollowupSeenOutput: false,
     voiceTurnOpen: false, turnAsr: "", turnShown: false, turnIsEcho: false, turnHadSpeaker: false, turnStartTs: 0,
     turnNudged: false, turnNudgedAt: 0,
     prevUserText: "",
@@ -298,6 +302,8 @@
     D.gateOpen = false; D.speechRun = 0; D.preRoll = []; D.hardCutDone = false;
     D.quietGateOpen = false; D.quietRun = 0; D.quietHangover = 0;
     D.voiceTurnOpen = false; D.turnAsr = ""; D.turnShown = false; D.turnIsEcho = false;
+    D.interactionInProgress = false; D.toolSubTurnInProgress = false;
+    D.awaitingToolFollowupUntil = 0; D.toolFollowupSeenOutput = false;
     D.turnNudged = false; D.turnNudgedAt = 0;
     const startSpeakingBusy = typeof playCtx !== "undefined" && playCtx && typeof playTime !== "undefined" && playTime > 0 && playCtx.currentTime < playTime;
     if (startSpeakingBusy) {
@@ -334,6 +340,8 @@
     D.quietGateOpen = false; D.quietRun = 0; D.quietHangover = 0;
     clearHold();
     D.voiceTurnOpen = false; D.turnAsr = ""; D.turnShown = false; D.turnIsEcho = false;
+    D.interactionInProgress = false; D.toolSubTurnInProgress = false;
+    D.awaitingToolFollowupUntil = 0; D.toolFollowupSeenOutput = false;
     D.turnNudged = false; D.turnNudgedAt = 0;
     duck(false);
     try { updateAllMicButtons(false); } catch (e) {}
@@ -608,7 +616,13 @@
       sessionResumption: D.resumeHandle ? { handle: D.resumeHandle } : {}
     };
   };
-  D.clearResumeHandle = function () { D.resumeHandle = null; };
+  D.clearResumeHandle = function () {
+    D.resumeHandle = null;
+    D.interactionInProgress = false;
+    D.toolSubTurnInProgress = false;
+    D.awaitingToolFollowupUntil = 0;
+    D.toolFollowupSeenOutput = false;
+  };
 
   D.onServerMessage = function (m) {
     if (!m) return;
@@ -622,6 +636,24 @@
       setTimeout(() => { try { reconnectFresh(true); } catch (e) {} }, Math.max(0, ms - 3000));
     }
     const sc = m.serverContent;
+    if (m.toolCall) {
+      D.awaitingToolFollowupUntil = Date.now() + 2500;
+      D.toolFollowupSeenOutput = false;
+    }
+    const hasPostToolModelOutput = Boolean(
+      sc && (
+        (sc.outputTranscription && sc.outputTranscription.text) ||
+        (sc.modelTurn && Array.isArray(sc.modelTurn.parts) && sc.modelTurn.parts.some(p => (p.inlineData && p.inlineData.data) || p.text))
+      )
+    );
+    if (hasPostToolModelOutput) {
+      D.toolFollowupSeenOutput = true;
+      D.awaitingToolFollowupUntil = 0;
+      if (D.toolSubTurnInProgress) {
+        D.toolSubTurnInProgress = false;
+        D.interactionInProgress = false;
+      }
+    }
     if (m.toolCall || (sc && (sc.outputTranscription || sc.modelTurn || sc.groundingMetadata))) {
       D.turnReplyStarted = true;
       D.turnNudged = false;
@@ -632,6 +664,10 @@
     if (sc.interrupted) {
       // 服务端确认用户插话：瞬间掐断本地已排队的全部音频（Live API 下发领先于实时，本地可能还囤着数秒）
       // 严禁因 inputTranscription 晚到 (>1.5s) 而把用户的真人语音峰值学进 echoFloor！
+      D.interactionInProgress = false;
+      D.toolSubTurnInProgress = false;
+      D.awaitingToolFollowupUntil = 0;
+      D.toolFollowupSeenOutput = false;
       D.interrupts++;
       confirmBargeIn("interrupted");
       try { stopAllAudioPlayback(); } catch (e) {}
@@ -640,8 +676,29 @@
       endVoiceTurn("interrupted");
       log("interrupted");
     }
+    if (sc.interactionStatus === "IN_PROGRESS") {
+      D.interactionInProgress = true;
+    } else if (sc.interactionStatus === "IDLE") {
+      D.interactionInProgress = false;
+      D.toolSubTurnInProgress = false;
+    }
     if (sc.turnComplete) {
-      endVoiceTurn("turnComplete");
+      const isToolSubTurn = !D.toolFollowupSeenOutput && D.awaitingToolFollowupUntil > Date.now();
+      if (sc.interactionStatus === "IN_PROGRESS" || isToolSubTurn) {
+        // Gemini 4 Live：深度思考过渡语（interactionStatus=IN_PROGRESS）或极速模式 toolCall 后的工具子轮结束，保持当前语音轮不提前关闭
+        D.interactionInProgress = true;
+        if (isToolSubTurn) {
+          D.toolSubTurnInProgress = true;
+          D.awaitingToolFollowupUntil = 0;
+        }
+        log(isToolSubTurn ? "turnComplete (tool sub-turn, awaiting followup)" : "turnComplete (interactionStatus=IN_PROGRESS)");
+      } else {
+        D.interactionInProgress = false;
+        D.toolSubTurnInProgress = false;
+        endVoiceTurn("turnComplete");
+      }
+    } else if (sc.interactionStatus === "IDLE" && D.voiceTurnOpen) {
+      endVoiceTurn("interactionStatus_idle");
     }
   };
 
@@ -652,6 +709,10 @@
       log("endVoiceTurn(" + src + ") ignored: user turn just started");
       return;
     }
+    D.interactionInProgress = false;
+    D.toolSubTurnInProgress = false;
+    D.awaitingToolFollowupUntil = 0;
+    D.toolFollowupSeenOutput = false;
     D.voiceTurnOpen = false;
     D.turnReplyStarted = false;
     D.turnNudged = false;
@@ -883,6 +944,8 @@
     D.quietGateOpen = false; D.quietRun = 0; D.quietHangover = 0;
     clearHold();
     D.voiceTurnOpen = false; D.turnAsr = ""; D.turnShown = false; D.turnIsEcho = false;
+    D.interactionInProgress = false; D.toolSubTurnInProgress = false;
+    D.awaitingToolFollowupUntil = 0; D.toolFollowupSeenOutput = false;
     D.turnNudged = false; D.turnNudgedAt = 0;
     pushModelHistory();
     log("bargeIn:", reason);
@@ -944,6 +1007,7 @@
     let s;
     if (D.gateOpen || D.pttForce) s = S.USER;
     else if (busy) s = S.MODEL;
+    else if (D.interactionInProgress) s = S.THINKING;
     else if (now - D.lastInputTs < 1200) s = S.USER;
     else if (typeof sceneLock !== "undefined" && sceneLock) s = S.THINKING;
     else s = S.LISTENING;
@@ -953,7 +1017,7 @@
   function labelsFor(s) {
     if (s === S.MODEL && D.strict) return STRICT_MODEL_LABEL;
     const base = LABELS[s] || LABELS[S.OFF];
-    let modelName = "Gemini 3.8 Live";
+    let modelName = "Gemini 4 Live";
     try {
       if (typeof window !== "undefined" && typeof window.getActiveModelObj === "function") {
         modelName = window.getActiveModelObj().shortName || "Gemini Live";

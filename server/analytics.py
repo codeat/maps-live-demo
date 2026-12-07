@@ -450,12 +450,15 @@ def get_stats(days: int = 30, include_bots: bool = False) -> dict:
         d["api_calls"] = day_api.get(d["day"], 0)
 
     by_model = _rows(
-        f"SELECT CASE WHEN model='' OR model IS NULL THEN '(未上报)' ELSE model END AS model,"
+        f"SELECT CASE WHEN model='' OR model IS NULL THEN '(未上报)'"
+        f" WHEN UPPER(COALESCE(thinking,'')) IN ('LOW','MEDIUM','HIGH') AND LOWER(model) NOT LIKE '%thinking%'"
+        f" THEN model || ' (thinking:' || UPPER(thinking) || ')'"
+        f" ELSE model END AS model,"
         f" COUNT(*) AS sessions, COALESCE(SUM(user_turns),0) AS user_turns,"
         f" COALESCE(SUM(tool_calls),0) AS tool_calls, COALESCE(SUM(interrupts),0) AS interrupts,"
         f" ROUND(COALESCE(SUM(audio_seconds),0)/60.0,1) AS voice_minutes,"
         f" ROUND(COALESCE(AVG(duration_s),0),1) AS avg_duration_s"
-        f" FROM sessions WHERE day>=?{bot_f} GROUP BY model ORDER BY sessions DESC", (since_day,))
+        f" FROM sessions WHERE day>=?{bot_f} GROUP BY 1 ORDER BY sessions DESC", (since_day,))
 
     by_endpoint = _rows(
         f"SELECT endpoint, COUNT(*) AS calls, ROUND(COALESCE(AVG(duration_ms),0),1) AS avg_ms,"
@@ -492,13 +495,18 @@ def get_stats(days: int = 30, include_bots: bool = False) -> dict:
         v["visitor_short"] = (v.get("visitor_id") or "")[:8]
 
     recent_sessions = _rows(
-        f"SELECT client_id, ts_ms, ip, city, country, model, duration_s, user_turns, model_turns,"
+        f"SELECT client_id, ts_ms, ip, city, country, model, thinking, duration_s, user_turns, model_turns,"
         f" tool_calls, interrupts, audio_seconds FROM sessions WHERE day>=?{bot_f}"
         f" ORDER BY ts_ms DESC LIMIT 30", (since_day,))
     for s in recent_sessions:
         s["time"] = datetime.fromtimestamp(s["ts_ms"] / 1000).strftime("%m-%d %H:%M:%S")
         s["voice_minutes"] = round((s.get("audio_seconds") or 0) / 60.0, 2)
-        s["model_short"] = (s.get("model") or "(未上报)").replace("models/", "")
+        base_model = (s.get("model") or "(未上报)").replace("models/", "")
+        th = (s.get("thinking") or "").upper()
+        if th in ("LOW", "MEDIUM", "HIGH") and "thinking" not in base_model.lower():
+            s["model_short"] = f"{base_model} ({th})"
+        else:
+            s["model_short"] = base_model
 
     return {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

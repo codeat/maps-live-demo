@@ -1272,53 +1272,83 @@ function updateMobileModePillsUI(mode) {
   broadcastTravelMode(mode);
 }
 
-// Gemini Live API 大模型配置与注册表 (支持 Gemini 3.8 Live、3.8 Live Extended Thinking 与 3.1 Flash Live)
+// Gemini Live API 大模型配置与注册表 (v122: 接入 Gemini 4 Live 单端点低延迟/深度思考，保留 3.8 / 3.1 对照)
+const MODEL_4_LIVE = "models/gemini-4-live";
+const MODEL_4_THINKING = "models/gemini-4-live#thinking";
 const MODEL_38_LIVE = "models/gemini-3.8-live";
 const MODEL_38_THINKING = "models/gemini-3.8-live-extended-thinking";
 const MODEL_31_LIVE = "models/gemini-3.1-flash-live-preview";
+const MODEL_MIGRATION_VERSION = "v4";
 
 const AVAILABLE_MODELS = [
   {
+    id: MODEL_4_LIVE,
+    apiModel: MODEL_4_LIVE,
+    name: "Gemini 4 Live (极速低延迟)",
+    shortName: "Gemini 4 Live",
+    tag: "4.0 Live",
+    supportsMapsTool: false,
+    thinkingLevel: "MINIMAL",
+    nonBlockingTools: false
+  },
+  {
+    id: MODEL_4_THINKING,
+    apiModel: MODEL_4_LIVE,
+    name: "Gemini 4 Live Thinking (深度思考)",
+    shortName: "Gemini 4 Thinking",
+    tag: "4.0 Thinking",
+    supportsMapsTool: false,
+    thinkingLevel: "LOW",
+    nonBlockingTools: true
+  },
+  {
     id: MODEL_38_LIVE,
-    name: "Gemini 3.8 Live (低延迟标准版)",
+    apiModel: MODEL_38_LIVE,
+    name: "Gemini 3.8 Live (低延迟对照版)",
     shortName: "Gemini 3.8 Live",
     tag: "3.8 Live",
     supportsMapsTool: false,
-    thinkingLevel: null
+    thinkingLevel: null,
+    nonBlockingTools: false
   },
   {
     id: MODEL_38_THINKING,
-    name: "Gemini 3.8 Live Thinking (深度思考增强版)",
+    apiModel: MODEL_38_THINKING,
+    name: "Gemini 3.8 Live Thinking (深度思考对照版)",
     shortName: "Gemini 3.8 Thinking",
     tag: "3.8 Thinking",
     supportsMapsTool: false,
-    thinkingLevel: "LOW"
+    thinkingLevel: "LOW",
+    nonBlockingTools: true
   },
   {
     id: MODEL_31_LIVE,
+    apiModel: MODEL_31_LIVE,
     name: "Gemini 3.1 Flash Live (经典版)",
     shortName: "Gemini 3.1 Live",
     tag: "3.1 Live",
     supportsMapsTool: true,
-    thinkingLevel: null
+    thinkingLevel: null,
+    nonBlockingTools: false
   }
 ];
 
-// 默认必须坚决优先采用全新的 Gemini 3.8 Live (低延迟标准版)
-let activeModel = MODEL_38_LIVE;
+// 默认优先采用最新的 Gemini 4 Live (极速低延迟)；老访客首次升级至 v4 自动切换，之后尊重用户手动选择
+let activeModel = MODEL_4_LIVE;
 try {
   if (typeof localStorage !== "undefined") {
+    const migVer = localStorage.getItem("mlModelMigrationVersion");
     const stored = localStorage.getItem("mlActiveModel");
-    // 若为空或为已过时的 3.1 经典版，直接升级重置为 3.8 Live；用户在当前会话明确切至 3.8 Thinking 则保留
-    if (stored && stored !== MODEL_31_LIVE && AVAILABLE_MODELS.some(m => m.id === stored)) {
+    if (migVer === MODEL_MIGRATION_VERSION && stored && AVAILABLE_MODELS.some(m => m.id === stored)) {
       activeModel = stored;
     } else {
-      activeModel = MODEL_38_LIVE;
-      localStorage.setItem("mlActiveModel", MODEL_38_LIVE);
+      activeModel = MODEL_4_LIVE;
+      localStorage.setItem("mlActiveModel", MODEL_4_LIVE);
+      localStorage.setItem("mlModelMigrationVersion", MODEL_MIGRATION_VERSION);
     }
   }
 } catch (e) {
-  activeModel = MODEL_38_LIVE;
+  activeModel = MODEL_4_LIVE;
 }
 
 function getActiveModelObj(id) {
@@ -1362,18 +1392,18 @@ function syncModelSelectUI() {
 function switchModel(newModelId) {
   if (!newModelId) return;
   activeModel = newModelId;
-  try { localStorage.setItem("mlActiveModel", newModelId); } catch (e) {}
+  try {
+    localStorage.setItem("mlActiveModel", newModelId);
+    localStorage.setItem("mlModelMigrationVersion", MODEL_MIGRATION_VERSION);
+  } catch (e) {}
   syncModelSelectUI();
   const obj = getActiveModelObj(newModelId);
-  console.log(`[Model] 切换大模型为: ${obj.name} (${newModelId})`);
+  const wireModel = obj.apiModel || obj.id;
+  console.log(`[Model] 切换大模型为: ${obj.name} (${wireModel}, thinking=${obj.thinkingLevel || "default"})`);
   showVoiceToast(`已切换至大模型: ${obj.shortName}`);
 
-  // 重置并重新建立 WebSocket 连接下发新模型的 setup 报文
-  if (ws) {
-    try { ws.close(); } catch (e) {}
-    ws = null;
-  }
-  connect();
+  // 切模型时清空旧模型会话续接句柄，避免跨模型携带旧 handle 建连失败
+  reconnectFresh(false);
 }
 
 let ws = null;
@@ -1652,6 +1682,20 @@ const FC = {
     }
   }]
 };
+
+function buildModelTools(modelObj) {
+  const m = modelObj || getActiveModelObj(activeModel);
+  const fcTool = (m && m.nonBlockingTools)
+    ? {
+        functionDeclarations: FC.functionDeclarations.map(fn =>
+          Object.assign({}, fn, { behavior: "NON_BLOCKING" })
+        )
+      }
+    : FC;
+  return (m && m.supportsMapsTool)
+    ? [{googleSearch: {}}, {googleMaps: {}}, fcTool]
+    : [{googleSearch: {}}, fcTool];
+}
 
 function $(id) { return document.getElementById(id); }
 
@@ -2232,9 +2276,8 @@ function connect() {
     const duplexOn = duplexReady();
     duplexSetupActive = duplexOn;
     const modelObj = getActiveModelObj(activeModel);
-    const modelTools = modelObj.supportsMapsTool
-      ? [{googleSearch: {}}, {googleMaps: {}}, FC]
-      : [{googleSearch: {}}, FC];
+    const wireModel = modelObj.apiModel || modelObj.id;
+    const modelTools = buildModelTools(modelObj);
 
     const genConfig = {
       responseModalities: ["AUDIO"],
@@ -2258,7 +2301,7 @@ function connect() {
     };
 
     ws.send(JSON.stringify({setup: {
-      model: activeModel,
+      model: wireModel,
       generationConfig: genConfig,
       outputAudioTranscription: {},
       inputAudioTranscription: inputTranscriptionConfig,
@@ -2414,6 +2457,12 @@ function connect() {
     const sc = m.serverContent || {};
     if (sc.interrupted) {
       // 服务端确认打断（用户开口 / 新文字指令）：清空本地播放队列；从这一刻起到达的音频属于新一轮，必须放行
+      if (typeof window !== "undefined") {
+        window.__modelInteractionInProgress = false;
+        window.__awaitingToolFollowupUntil = 0;
+        window.__toolFollowupSeenOutput = false;
+        if (window.__toolFollowupTimer) { clearTimeout(window.__toolFollowupTimer); window.__toolFollowupTimer = null; }
+      }
       stopAllAudioPlayback();
       clearLateAudioGate("interrupted");
       markModelBoundaryCleared();
@@ -2480,6 +2529,11 @@ function connect() {
       }
     }
     if (sc.outputTranscription && sc.outputTranscription.text) {
+      if (typeof window !== "undefined") {
+        window.__toolFollowupSeenOutput = true;
+        window.__awaitingToolFollowupUntil = 0;
+        if (window.__toolFollowupTimer) { clearTimeout(window.__toolFollowupTimer); window.__toolFollowupTimer = null; }
+      }
       prepareFreshModelTurnIfNeeded();
       if ($("modelBubble").textContent === "思考中…" || $("modelBubble").textContent === "正在收听…" || $("modelBubble").textContent === "正在思考与实时检索中…") {
         $("modelBubble").textContent = "";
@@ -2538,6 +2592,11 @@ function connect() {
 
     (sc.modelTurn && sc.modelTurn.parts || []).forEach(p => {
       if (p.text && !currentModelTranscript.includes(p.text)) {
+        if (typeof window !== "undefined") {
+          window.__toolFollowupSeenOutput = true;
+          window.__awaitingToolFollowupUntil = 0;
+          if (window.__toolFollowupTimer) { clearTimeout(window.__toolFollowupTimer); window.__toolFollowupTimer = null; }
+        }
         prepareFreshModelTurnIfNeeded();
         if ($("modelBubble").textContent === "思考中…" || $("modelBubble").textContent === "正在收听…" || $("modelBubble").textContent === "正在思考与实时检索中…") {
           $("modelBubble").textContent = "";
@@ -2561,13 +2620,24 @@ function connect() {
         checkAndTriggerSmartNavigation(currentUserTranscript, currentModelTranscript, sc.groundingMetadata, false);
       }
       if (p.inlineData && p.inlineData.data) {
+        if (typeof window !== "undefined") {
+          window.__toolFollowupSeenOutput = true;
+          window.__awaitingToolFollowupUntil = 0;
+          if (window.__toolFollowupTimer) { clearTimeout(window.__toolFollowupTimer); window.__toolFollowupTimer = null; }
+        }
         prepareFreshModelTurnIfNeeded();
         playPcm(p.inlineData.data);
       }
     });
 
-    if (sc.turnComplete) {
-      clearLateAudioGate("turnComplete");
+    function finalizeModelTurn(reason) {
+      if (typeof window !== "undefined") {
+        window.__modelInteractionInProgress = false;
+        window.__awaitingToolFollowupUntil = 0;
+        window.__toolFollowupSeenOutput = false;
+        if (window.__toolFollowupTimer) { clearTimeout(window.__toolFollowupTimer); window.__toolFollowupTimer = null; }
+      }
+      clearLateAudioGate(reason);
       markModelBoundaryCleared();
       sceneLock = false;
       updateDispatchUI();
@@ -2590,6 +2660,45 @@ function connect() {
 
       $("btnSend").disabled = false;
       document.querySelectorAll(".chip").forEach(c => c.classList.remove("playing"));
+    }
+
+    if (sc.interactionStatus === "IN_PROGRESS") {
+      if (typeof window !== "undefined") window.__modelInteractionInProgress = true;
+    }
+
+    if (sc.turnComplete) {
+      // Gemini 4 Live 两种中间 turnComplete 保护：
+      //   1) 深度思考模式（NON_BLOCKING）：过渡播报携带 interactionStatus="IN_PROGRESS"，后台推理仍在进行；
+      //   2) 极速模式（MINIMAL）：toolCall 下发后 ~1ms 会立即附带工具子轮的 turnComplete，随后 ~400ms 才下发 toolResponse 语音确认。
+      // 两种情况下都绝不能提前调用 finalizeModelTurn() / markModelBoundaryCleared()，否则后续确认语音到达时会误调 exitNavigation() 关掉刚打开的路线卡片！
+      const isIntermediateToolSubTurn = Boolean(
+        typeof window !== "undefined" &&
+        !window.__toolFollowupSeenOutput &&
+        window.__awaitingToolFollowupUntil &&
+        Date.now() < window.__awaitingToolFollowupUntil
+      );
+      if (sc.interactionStatus === "IN_PROGRESS" || isIntermediateToolSubTurn) {
+        if (typeof window !== "undefined") {
+          if (sc.interactionStatus === "IN_PROGRESS") window.__modelInteractionInProgress = true;
+          if (isIntermediateToolSubTurn) {
+            window.__awaitingToolFollowupUntil = 0;
+            if (window.__toolFollowupTimer) clearTimeout(window.__toolFollowupTimer);
+            window.__toolFollowupTimer = setTimeout(() => {
+              window.__toolFollowupTimer = null;
+              if (!window.__toolFollowupSeenOutput && sceneLock) {
+                finalizeModelTurn("tool_followup_timeout");
+              }
+            }, 6000);
+          }
+        }
+        clearLateAudioGate(isIntermediateToolSubTurn ? "turnComplete_tool_subturn" : "turnComplete_in_progress");
+        updateDispatchUI();
+        broadcastModelTranscript(currentModelTranscript);
+      } else {
+        finalizeModelTurn("turnComplete");
+      }
+    } else if (sc.interactionStatus === "IDLE" && typeof window !== "undefined" && window.__modelInteractionInProgress) {
+      finalizeModelTurn("interactionStatus_idle");
     }
 
     if (m.toolCall) {
@@ -2686,6 +2795,10 @@ function connect() {
             name: fc.name,
             response: toolRespPayload
           }]}}));
+        if (typeof window !== "undefined") {
+          window.__awaitingToolFollowupUntil = Date.now() + 2500;
+          window.__toolFollowupSeenOutput = false;
+        }
       });
     }
   };
@@ -2693,6 +2806,12 @@ function connect() {
   ws.onclose = (ev) => {
     if (!ready && typeof window !== "undefined" && window.DuplexVoice) {
       try { window.DuplexVoice.clearResumeHandle(); } catch (e) {}
+    }
+    if (typeof window !== "undefined") {
+      window.__modelInteractionInProgress = false;
+      window.__awaitingToolFollowupUntil = 0;
+      window.__toolFollowupSeenOutput = false;
+      if (window.__toolFollowupTimer) { clearTimeout(window.__toolFollowupTimer); window.__toolFollowupTimer = null; }
     }
     ready = false;
     // 连接已断：上一轮不可能再收到 turnComplete，复位轮次锁并解除迟到帧门，避免下一轮开头被误吞
@@ -2736,6 +2855,12 @@ function reconnectFresh(keepResumeHandle) {
   if (ws) {
     try { ws.onclose = null; ws.onerror = null; ws.close(); } catch (e) {}
     ws = null;
+  }
+  if (typeof window !== "undefined") {
+    window.__modelInteractionInProgress = false;
+    window.__awaitingToolFollowupUntil = 0;
+    window.__toolFollowupSeenOutput = false;
+    if (window.__toolFollowupTimer) { clearTimeout(window.__toolFollowupTimer); window.__toolFollowupTimer = null; }
   }
   ready = false;
   sceneLock = false;
@@ -4177,6 +4302,7 @@ window.getVoiceState = () => ({
 });
 window.getActiveModel = () => activeModel;
 window.getActiveModelObj = getActiveModelObj;
+window.buildModelTools = buildModelTools;
 window.switchModel = switchModel;
 window.AVAILABLE_MODELS = AVAILABLE_MODELS;
 window.getAudioSinkMode = getAudioSinkMode;

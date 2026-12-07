@@ -523,6 +523,7 @@ async def ws_proxy(request):
     async def u2c():
         # v121: 不能用 `async for msg in upstream`——aiohttp 的异步迭代器遇到 CLOSE/CLOSING/CLOSED 帧会直接 StopAsyncIteration，
         # 循环体永远看不到关闭码与原因（这正是此前“只看到会话通道关闭、说不出是哪条配额”的根因）。改用显式 receive() 拿到 CLOSE 帧的 code/reason。
+        awaiting_tool_followup = False
         while True:
             try:
                 msg = await upstream.receive()
@@ -541,20 +542,34 @@ async def ws_proxy(request):
                             log_user_msg(cid, sc["inputTranscription"]["text"], source="voice_asr")
                             analytics.session_bump(cid, "user_turns")
                         if "outputTranscription" in sc and sc["outputTranscription"].get("text"):
+                            awaiting_tool_followup = False
                             log_model_msg(cid, sc["outputTranscription"]["text"], is_final=False)
                         if "modelTurn" in sc:
                             for part in sc["modelTurn"].get("parts", []):
+                                if "inlineData" in part or "text" in part:
+                                    awaiting_tool_followup = False
                                 if "text" in part:
                                     log_model_msg(cid, part["text"], is_final=False)
                         if sc.get("interrupted"):
+                            awaiting_tool_followup = False
                             analytics.session_bump(cid, "interrupts")
                             log_event("MODEL_TURN", "大模型播报被打断 (interrupted) —— 用户开口 / 新指令", client_id=cid)
                         if sc.get("turnComplete"):
-                            analytics.session_bump(cid, "model_turns")
-                            log_event("MODEL_TURN", "大模型本轮响应全部结束 (turnComplete)", client_id=cid)
+                            inter_status = sc.get("interactionStatus")
+                            if inter_status == "IN_PROGRESS":
+                                log_event("MODEL_TURN", "大模型中间播报结束 (turnComplete, interactionStatus=IN_PROGRESS)", client_id=cid)
+                            elif awaiting_tool_followup and not inter_status:
+                                awaiting_tool_followup = False
+                                log_event("MODEL_TURN", "大模型工具调用子轮结束 (turnComplete, awaiting toolResponse followup)", client_id=cid)
+                            else:
+                                awaiting_tool_followup = False
+                                analytics.session_bump(cid, "model_turns")
+                                suffix = f", interactionStatus={inter_status}" if inter_status else ""
+                                log_event("MODEL_TURN", f"大模型本轮响应全部结束 (turnComplete{suffix})", client_id=cid)
                         if parsed.get("goAway"):
                             log_event("WS_CONN", f"上游 goAway，剩余 {parsed['goAway'].get('timeLeft')}，前端将带句柄续接", client_id=cid)
                         if "toolCall" in parsed:
+                            awaiting_tool_followup = True
                             for fc in parsed["toolCall"].get("functionCalls", []):
                                 log_tool_call(cid, fc.get("name", "unknown"), fc.get("args", {}))
                                 analytics.session_bump(cid, "tool_calls")
