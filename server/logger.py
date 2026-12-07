@@ -15,7 +15,11 @@ from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(HERE, "logs")
-os.makedirs(LOG_DIR, exist_ok=True)
+if not os.path.isdir(LOG_DIR):
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+    except OSError:
+        pass
 
 TEXT_LOG_PATH = os.path.join(LOG_DIR, "maps_live.log")
 JSONL_LOG_PATH = os.path.join(LOG_DIR, "events.jsonl")
@@ -32,8 +36,9 @@ class MillisecondFormatter(logging.Formatter):
         return f"{t}.{int(record.msecs):03d}"
 
 if not logger.handlers:
+    # delay=True：仅在真正写入日志时打开写句柄，确保非 root 只读导入（如 view_logs.py）不触发 PermissionError
     file_handler = RotatingFileHandler(
-        TEXT_LOG_PATH, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
+        TEXT_LOG_PATH, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8", delay=True
     )
     formatter = MillisecondFormatter("[%(asctime)s] [%(levelname)s] %(message)s")
     file_handler.setFormatter(formatter)
@@ -132,7 +137,47 @@ def log_client_telemetry(data: dict):
     log_event(category, f"前端上报: {msg}", level=level, client_id=client_id, extra=extra)
 
 
-def get_recent_logs(limit: int = 100, category: str = None, level: str = None) -> list:
+def _normalize_categories(category):
+    if not category:
+        return None
+    if isinstance(category, str):
+        return (category,)
+    return tuple(category)
+
+
+def _level_allowed_set(level: str):
+    if not level:
+        return None
+    lvl = level.upper()
+    if lvl in ("WARN", "WARNING"):
+        return ("WARNING", "WARN", "ERROR", "CRITICAL")
+    if lvl == "ERROR":
+        return ("ERROR", "CRITICAL")
+    return (lvl,)
+
+
+def category_matches_line(line: str, category) -> bool:
+    cats = _normalize_categories(category)
+    if not cats:
+        return True
+    return any(f"[{c}]" in line for c in cats)
+
+
+def level_matches_line(line: str, level: str) -> bool:
+    allowed = _level_allowed_set(level)
+    if not allowed:
+        return True
+    return any(f"[{lv}]" in line for lv in allowed)
+
+
+def level_matches_event(ev_level: str, level: str) -> bool:
+    allowed = _level_allowed_set(level)
+    if not allowed:
+        return True
+    return (ev_level or "").upper() in allowed
+
+
+def get_recent_logs(limit: int = 100, category=None, level: str = None) -> list:
     """获取最近的日志文本行。"""
     if not os.path.exists(TEXT_LOG_PATH):
         return []
@@ -141,9 +186,9 @@ def get_recent_logs(limit: int = 100, category: str = None, level: str = None) -
             lines = f.readlines()
         matched = []
         for line in reversed(lines):
-            if category and f"[{category}]" not in line:
+            if not category_matches_line(line, category):
                 continue
-            if level and f"[{level.upper()}]" not in line:
+            if not level_matches_line(line, level):
                 continue
             matched.append(line.rstrip("\r\n"))
             if len(matched) >= limit:
@@ -153,10 +198,11 @@ def get_recent_logs(limit: int = 100, category: str = None, level: str = None) -
         return [f"读取日志失败: {e}"]
 
 
-def get_recent_events(limit: int = 100, category: str = None) -> list:
+def get_recent_events(limit: int = 100, category=None, level: str = None) -> list:
     """从 jsonl 获取最近的结构化事件列表。"""
     if not os.path.exists(JSONL_LOG_PATH):
         return []
+    cats = _normalize_categories(category)
     events = []
     try:
         with open(JSONL_LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
@@ -167,7 +213,9 @@ def get_recent_events(limit: int = 100, category: str = None) -> list:
                 continue
             try:
                 ev = json.loads(line)
-                if category and ev.get("category") != category:
+                if cats and ev.get("category") not in cats:
+                    continue
+                if not level_matches_event(ev.get("level", ""), level):
                     continue
                 events.append(ev)
                 if len(events) >= limit:

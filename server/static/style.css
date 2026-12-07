@@ -231,13 +231,15 @@ body, html {
 .dot-y { background: #fbbc05; }
 .dot-g { background: #34a853; }
 
-/* 控制台次级状态与配置条 (城市与模型胶囊，与主搜索解耦) */
+/* 控制台次级状态与配置条 (城市、模型、音色胶囊，与主搜索解耦；自适应换行防窄屏裁剪) */
 .panel-meta-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: nowrap;
+  gap: 6px;
+  flex-wrap: wrap;
   padding: 0 2px;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .city-selector-wrap {
@@ -331,6 +333,55 @@ body, html {
   pointer-events: none;
 }
 
+/* v123: 语音音色切换胶囊（三端风格统一，与蓝色模型胶囊柔和区分） */
+.voice-selector-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  background: #f3e8fd;
+  border-radius: 16px;
+  padding: 4px 8px 4px 8px;
+  border: 1px solid rgba(132, 48, 206, 0.28);
+  box-shadow: 0 1px 3px rgba(132, 48, 206, 0.08);
+  transition: all 0.15s ease;
+  cursor: pointer;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.voice-selector-wrap:hover {
+  background: #e9d2fd;
+  border-color: rgba(132, 48, 206, 0.48);
+}
+
+.voice-select {
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent;
+  border: none;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #7627bb;
+  padding-right: 12px;
+  cursor: pointer;
+  outline: none;
+  max-width: 100%;
+}
+
+.voice-select option {
+  background: #ffffff;
+  color: #202124;
+}
+
+.voice-arrow {
+  position: absolute;
+  right: 6px;
+  font-size: 9px;
+  color: #7627bb;
+  pointer-events: none;
+}
+
 .meta-status-pill {
   display: inline-flex;
   align-items: center;
@@ -399,6 +450,52 @@ body, html {
   pointer-events: none;
 }
 
+.ast-voice-selector-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  background: rgba(192, 132, 252, 0.14);
+  border: 1px solid rgba(192, 132, 252, 0.32);
+  border-radius: 14px;
+  padding: 2px 8px 2px 8px;
+  transition: all 0.2s ease;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.ast-voice-selector-wrap:hover {
+  background: rgba(192, 132, 252, 0.22);
+  border-color: rgba(192, 132, 252, 0.62);
+}
+
+.ast-voice-select {
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent;
+  border: none;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  color: #f3e8ff;
+  padding-right: 14px;
+  cursor: pointer;
+  outline: none;
+  letter-spacing: 0.2px;
+}
+
+.ast-voice-select option {
+  background: #1e293b;
+  color: #f8fafc;
+}
+
+.ast-voice-arrow {
+  position: absolute;
+  right: 6px;
+  font-size: 9px;
+  color: #d8b4fe;
+  pointer-events: none;
+}
+
 .mob-model-wrap {
   position: relative;
   display: inline-flex;
@@ -434,6 +531,46 @@ body, html {
   right: 4px;
   font-size: 8px;
   color: #1a73e8;
+  pointer-events: none;
+}
+
+.mob-voice-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  background: #f3e8fd;
+  border-radius: 14px;
+  padding: 3px 6px 3px 8px;
+  flex-shrink: 0;
+  border: 1px solid rgba(132, 48, 206, 0.26);
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.mob-voice-select {
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent;
+  border: none;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  color: #7627bb;
+  cursor: pointer;
+  outline: none;
+  padding-right: 10px;
+}
+
+.mob-voice-select option {
+  background: #ffffff;
+  color: #202124;
+}
+
+.mob-voice-arrow {
+  position: absolute;
+  right: 4px;
+  font-size: 8px;
+  color: #7627bb;
   pointer-events: none;
 }
 
@@ -3059,17 +3196,19 @@ body, html {
 }
 
 .mobile-app-header {
-  padding: 6px 12px 10px !important;
+  padding: 6px 10px 8px !important;
   display: flex !important;
   align-items: center !important;
-  gap: 8px !important;
+  flex-wrap: wrap !important;
+  gap: 6px !important;
   background: #ffffff !important;
   border-bottom: 1px solid #f1f3f4 !important;
+  box-sizing: border-box !important;
 }
 
 .mob-city-wrap {
-  flex: 1 !important;
-  min-width: 0 !important;
+  flex: 1 1 120px !important;
+  min-width: 100px !important;
 }
 
 .mob-city-select {
@@ -4124,6 +4263,7 @@ body, html {
 .ast-brand {
   display: flex !important;
   align-items: center !important;
+  flex-wrap: wrap !important;
   gap: 8px !important;
 }
 

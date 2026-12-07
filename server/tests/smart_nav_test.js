@@ -24,6 +24,10 @@ function remoteLog() {}
 const sanMatch = appCode.match(/function sanitizeDestinationName\(name\) \{([\s\S]*?)\n\}/);
 const sanitizeDestinationName = sanMatch ? new Function('name', sanMatch[1]) : (n) => String(n || '').trim();
 
+const modeMatch = appCode.match(/function inferTravelMode\(uText, mText\) \{([\s\S]*?)\n\}/);
+if (!modeMatch) throw new Error("inferTravelMode not found in app.js");
+const inferTravelMode = new Function('uText', 'mText', modeMatch[1]);
+
 const valMatch = appCode.match(/function isValidDestinationName\(dest\) \{([\s\S]*?)\n\}/);
 if (!valMatch) throw new Error("isValidDestinationName not found in app.js");
 const isValidDestinationName = (dest) => new Function('dest', 'sanitizeDestinationName', valMatch[1])(dest, sanitizeDestinationName);
@@ -35,10 +39,12 @@ const CANONICAL_LANDMARKS = eval(lmMatch[1]);
 const funcMatch = appCode.match(/function checkAndTriggerSmartNavigation\(userText, modelText, gm, isFinal\) \{([\s\S]*?)\n  \}/);
 if (!funcMatch) throw new Error("checkAndTriggerSmartNavigation not found in app.js");
 
+const mockWindow = { lastRecommendedOptionsList: [] };
 const rawFunc = new Function(
   'userText', 'modelText', 'gm', 'isFinal',
   'CANONICAL_LANDMARKS', 'dispatchState', 'activeDestination', 'lastRecommendedDestination',
   'prepareRouteAndModeSelection', 'updateDispatchUI', '$', 'isValidDestinationName', 'remoteLog',
+  'sanitizeDestinationName', 'inferTravelMode', 'window',
   `
   function extractRealtimeOptions(t) {
     if (t.includes("第一家是") && t.includes("第二家是")) return [{name:"A"},{name:"B"}];
@@ -48,7 +54,7 @@ const rawFunc = new Function(
 );
 
 function runTest(u, m, gm, isFinal) {
-  rawFunc(u, m, gm, isFinal, CANONICAL_LANDMARKS, dispatchState, activeDestination, lastRecommendedDestination, prepareRouteAndModeSelection, updateDispatchUI, $, isValidDestinationName, remoteLog);
+  rawFunc(u, m, gm, isFinal, CANONICAL_LANDMARKS, dispatchState, activeDestination, lastRecommendedDestination, prepareRouteAndModeSelection, updateDispatchUI, $, isValidDestinationName, remoteLog, sanitizeDestinationName, inferTravelMode, mockWindow);
   return { routePrepared, activeDestination, dispatchState, lastRecommendedDestination };
 }
 
@@ -103,23 +109,30 @@ function assert(name, condition, details = "") {
   );
 }
 
-// Test 3: 多轮代词消解 (用户说“导航过去”)
+// Test 3: 多轮代词消解 (用户说“导航过去”：流式阶段不抢跑旧缓存，turnComplete 安全网精准命中上下文)
 {
   activeDestination = "";
   selectedTravelMode = "";
   dispatchState = { hasFc: false, fcArgs: "" };
   routePrepared = null;
+  mockWindow.lastRecommendedOptionsList = [];
   lastRecommendedDestination = "滨海湾金沙活动广场 (Event Plaza · 水幕灯光秀最佳观赏点)";
 
   const userQuery = "导航过去";
   const modelReply = "好的，马上为您规划路线。";
 
-  const res = runTest(userQuery, modelReply, null, false);
-
+  const resStream = runTest(userQuery, modelReply, null, false);
   assert(
-    "多轮代词'导航过去'命中上下文",
-    res.routePrepared && res.routePrepared.dest.includes("滨海湾金沙活动广场"),
-    `dest="${res.routePrepared && res.routePrepared.dest}"`
+    "多轮代词'导航过去'流式阶段(!isFinal)不凭旧缓存抢跑",
+    resStream.routePrepared === null,
+    `streamDest="${resStream.routePrepared && resStream.routePrepared.dest}"`
+  );
+
+  const resFinal = runTest(userQuery, modelReply, null, true);
+  assert(
+    "多轮代词'导航过去'在 turnComplete (isFinal=true) 命中上下文",
+    resFinal.routePrepared && resFinal.routePrepared.dest.includes("滨海湾金沙活动广场"),
+    `dest="${resFinal.routePrepared && resFinal.routePrepared.dest}"`
   );
 }
 
@@ -247,6 +260,134 @@ function assert(name, condition, details = "") {
   assert("isValidDestinationName('上车点') === false", isValidDestinationName("上车点") === false);
   assert("isValidDestinationName('Alchemist The Heeren') === true", isValidDestinationName("Alchemist The Heeren") === true);
   assert("isValidDestinationName('滨海湾金沙') === true", isValidDestinationName("滨海湾金沙") === true);
+}
+
+// Test 11 (v123 / P0-1): 完整复现生产 cid #16 事故（Turn #6 7-Eleven 脏缓存 → Turn #9 流式 4 片规划百丽宫「翡翠金阁」步行路线）
+{
+  activeDestination = "";
+  selectedTravelMode = "";
+  dispatchState = { hasFc: false, fcArgs: "" };
+  routePrepared = null;
+  mockWindow.lastRecommendedOptionsList = [];
+  lastRecommendedDestination = "7-Eleven";
+
+  const u = "后边百丽宫嘛，推荐导航一下。";
+  const r1 = runTest(u, "没问题，马上为您", null, false);
+  assert("cid #16 分片1('没问题，马上为您') 绝不被 7-Eleven 脏缓存截胡", r1.routePrepared === null, `got=${JSON.stringify(r1.routePrepared)}`);
+
+  const r2 = runTest(u, "没问题，马上为您规划前往百丽", null, false);
+  assert("cid #16 分片2('规划前往百丽') 未闭合绝不抢跑", r2.routePrepared === null, `got=${JSON.stringify(r2.routePrepared)}`);
+
+  const r3 = runTest(u, "没问题，马上为您规划前往百丽宫「翡翠金阁」", null, false);
+  assert("cid #16 分片3('百丽宫「翡翠金阁」') 尚未吐出'步行路线。'不提前抢跑 DRIVING", r3.routePrepared === null, `got=${JSON.stringify(r3.routePrepared)}`);
+
+  const r4 = runTest(u, "没问题，马上为您规划前往百丽宫「翡翠金阁」的步行路线。", null, false);
+  assert(
+    "cid #16 分片4完整闭合后精准命中翡翠金阁 + WALKING（绝非 7-Eleven / DRIVING）",
+    r4.routePrepared && r4.routePrepared.dest.includes("翡翠金阁") && !r4.routePrepared.dest.includes("7-Eleven") && r4.routePrepared.mode === "WALKING",
+    `got=${JSON.stringify(r4.routePrepared)}`
+  );
+}
+
+// Test 12 (v123 / P0-4): 反问/征询句拦截（“需要我为您规划路线吗？”绝不误弹路线卡）
+{
+  activeDestination = "";
+  selectedTravelMode = "";
+  dispatchState = { hasFc: false, fcArgs: "" };
+  routePrepared = null;
+  mockWindow.lastRecommendedOptionsList = [];
+  lastRecommendedDestination = "";
+
+  const rAsk1 = runTest("附近有什么好玩的地方？", "为您推荐滨海湾花园，需要我为您规划路线吗？", null, true);
+  assert("反问征询句('需要我为您规划路线吗？')绝不误触发 SmartNav", rAsk1.routePrepared === null, `got=${JSON.stringify(rAsk1.routePrepared)}`);
+
+  const rAsk2 = runTest("百丽宫有什么中餐？", "百丽宫里的翡翠金阁很受欢迎，要不要现在为您导航过去？", null, true);
+  assert("反问征询句('要不要现在为您导航过去？')绝不误触发 SmartNav", rAsk2.routePrepared === null, `got=${JSON.stringify(rAsk2.routePrepared)}`);
+}
+
+// Test 13 (v123 / P0-1): 明确序数(“后面一家”)命中第 2 候选 & 候选不足时绝不静默退化为过期第 1 家
+{
+  activeDestination = "";
+  selectedTravelMode = "";
+  dispatchState = { hasFc: false, fcArgs: "" };
+  routePrepared = null;
+  mockWindow.lastRecommendedOptionsList = [
+    { name: "翡翠金阁", destination: "翡翠金阁" },
+    { name: "御宝轩", destination: "御宝轩" }
+  ];
+  lastRecommendedDestination = "翡翠金阁";
+
+  const rOrd = runTest("后面一家", "好的，马上为您规划步行路线。", null, true);
+  assert(
+    "序数'后面一家'精准对齐屏幕第 2 项御宝轩 + WALKING",
+    rOrd.routePrepared && rOrd.routePrepared.dest === "御宝轩" && rOrd.routePrepared.mode === "WALKING",
+    `got=${JSON.stringify(rOrd.routePrepared)}`
+  );
+
+  // 仅 1 个候选时用户说“去第二家”，严禁静默回退到过期 7-Eleven
+  activeDestination = "";
+  selectedTravelMode = "";
+  dispatchState = { hasFc: false, fcArgs: "" };
+  routePrepared = null;
+  mockWindow.lastRecommendedOptionsList = [{ name: "翡翠金阁", destination: "翡翠金阁" }];
+  lastRecommendedDestination = "7-Eleven";
+  const rMiss = runTest("去第二家", "好的。", null, true);
+  assert(
+    "用户要'去第二家'但屏幕仅有 1 项时绝不静默退化为过期 7-Eleven",
+    rMiss.routePrepared === null,
+    `got=${JSON.stringify(rMiss.routePrepared)}`
+  );
+}
+
+// Test 14 (v123): 策略 D 非词典小众店名 + 去除“的步行路线”与直角引号 + inferTravelMode 单元测试
+{
+  activeDestination = "";
+  selectedTravelMode = "";
+  dispatchState = { hasFc: false, fcArgs: "" };
+  routePrepared = null;
+  mockWindow.lastRecommendedOptionsList = [];
+  lastRecommendedDestination = "7-Eleven";
+
+  const rD = runTest("帮我导航去米其林小馆", "没问题，马上为您规划前往「米其林小馆」的步行路线。", null, true);
+  assert(
+    "策略 D 精准剥离直角引号与'的步行路线'提取非词典店名 + WALKING",
+    rD.routePrepared && rD.routePrepared.dest === "米其林小馆" && rD.routePrepared.mode === "WALKING",
+    `got=${JSON.stringify(rD.routePrepared)}`
+  );
+
+  assert("inferTravelMode('走过去', '') === 'WALKING'", inferTravelMode("走过去", "") === "WALKING");
+  assert("inferTravelMode('骑车去', '') === 'BICYCLING'", inferTravelMode("骑车去", "") === "BICYCLING");
+  assert("inferTravelMode('', '规划路线带您过去。您是想开车、走路还是骑车去呢？') === 'DRIVING'",
+    inferTravelMode("", "我现在就规划路线带您过去。您是想开车、走路还是骑车去呢？") === "DRIVING");
+  assert("inferTravelMode('', '规划前往百丽宫「翡翠金阁」的步行路线。') === 'WALKING'",
+    inferTravelMode("", "没问题，马上为您规划前往百丽宫「翡翠金阁」的步行路线。") === "WALKING");
+}
+
+// Test 15 (v123.1 / S2-6): 完整复现现网 S2-6（“后边百丽宫嘛，推荐导航一下。”→ 双店推荐反问且带 ASR 空格“您想去 哪家”）
+{
+  activeDestination = "";
+  selectedTravelMode = "";
+  dispatchState = { hasFc: false, fcArgs: "" };
+  routePrepared = null;
+  mockWindow.lastRecommendedOptionsList = [];
+  lastRecommendedDestination = "";
+
+  const uS26 = "后边百丽宫嘛，推荐导航一下。";
+  // 流式首句尚未出现“或者去”与“您想去 哪家”：因 uText 含“推荐”且无明确序数且 !modelConfirmsNav，严禁流式抢跑
+  const rChunk0 = runTest(uS26, "百丽宫里有御宝至尊烤鸭店，他家的烤鸭非常出名。", null, false);
+  assert("S2-6 流式首句（含'推荐'无序数且模型未确认导航）绝不凭句号抢跑 SmartNav", rChunk0.routePrepared === null, `got=${JSON.stringify(rChunk0.routePrepared)}`);
+
+  // 流式分片出现“；或者去 翡翠金阁尝尝点心。”
+  const rChunk1 = runTest(uS26, "百丽宫里有御宝至尊烤鸭店，他家的烤鸭非常出名；或者去 翡翠金阁尝尝点心。", null, false);
+  assert("S2-6 流式双店推荐分片（；或者去）绝不抢跑 SmartNav", rChunk1.routePrepared === null, `got=${JSON.stringify(rChunk1.routePrepared)}`);
+
+  // 终态含 ASR 插入空格“您想去 哪家我帮您导航？”
+  const rFinal = runTest(uS26, "百丽宫里有御宝至尊烤鸭店，他家的烤鸭非常出名；或者去 翡翠金阁尝尝点心。您想去 哪家我帮您导航？", null, true);
+  assert("S2-6 终态带空格反问('您想去 哪家我帮您导航？')经 mCompact 规范化后精准拦截 SmartNav", rFinal.routePrepared === null, `got=${JSON.stringify(rFinal.routePrepared)}`);
+
+  // 带空格反问征询句同样被 mCompact 拦截
+  const rAskSpace = runTest("附近有什么好玩的地方？", "为您推荐滨海湾花园，需要 我为您 规划 路线 吗？", null, true);
+  assert("S2-6 带空格征询句('需要 我为您 规划 路线 吗？')精准拦截 SmartNav", rAskSpace.routePrepared === null, `got=${JSON.stringify(rAskSpace.routePrepared)}`);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

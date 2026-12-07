@@ -904,9 +904,10 @@ const MODEL_TEXT = "为您推荐两个打卡点：第一家是滨海湾花园，
       hRace.calls.userBroadcasts.at(-1) === "那有粤菜吗？",
       "sources=" + hRace.g().activeAudioSources.size + " model=" + hRace.g().currentModelTranscript + " user=" + JSON.stringify(hRace.calls.userBroadcasts));
 
-    // T23d: 静态配置核验：锁定中文 cmn-CN 防西语幻觉 + 550ms 静音断句 + 12帧(480ms)净音预卷防漏句首语气词
-    assert("T23d setup 锁定 speechConfig.languageCode = cmn-CN 且 VAD silenceDurationMs ≤ 550ms 且 preRollFrames === 12",
-      /speechConfig:\s*\{\s*languageCode:\s*"cmn-CN"\s*\}/.test(appSrc) &&
+    // T23d (v123): 静态配置核验：默认大陆普通话音色 (zh-cn-techagent-1 + zh-CN) + 3.1 自动回退 Aoede + 550ms 静音断句 + 12帧净音预卷
+    assert("T23d setup 通过 resolveEffectiveVoice 配置 speechConfig (含 languageCode + prebuiltVoiceConfig) 且 VAD silenceDurationMs ≤ 550ms 且 preRollFrames === 12",
+      /resolveEffectiveVoice\(/.test(appSrc) &&
+      /speechConfig:\s*\{\s*languageCode:\s*effVoice\.languageCode\s*,\s*voiceConfig:\s*\{\s*prebuiltVoiceConfig:\s*\{\s*voiceName:\s*effVoice\.voiceName\s*\}\s*\}\s*\}/.test(appSrc) &&
       hRace.D().CFG.silenceDurationMs <= 550 &&
       hRace.D().CFG.preRollFrames === 12);
 
@@ -941,10 +942,11 @@ const MODEL_TEXT = "为您推荐两个打卡点：第一家是滨海湾花园，
     hHes.pushFrame(0.006); // “额”与“有”之间 1 帧微停顿（dtDip 保护不归零）
     hHes.pushFrame(0.014); // “有”帧 1（累计第 3 帧有效语音 → 立即开门！）
     assert("T25a ‘额…有法餐吗’跨越阈值 + 1帧微停顿不归零，在‘有’字起音瞬间即成功开门", hHes.D().gateOpen === true);
-    assert("T25b 锁定 temperature=0.25 稳住普通话发音，且提示词禁用怪异词并强制中文化店名",
-      /temperature:\s*0\.25/.test(appSrc) &&
+    assert("T25b 调整 temperature=0.55 自然抑扬顿挫，且提示词禁用怪异词并强制中文化店名与纯简体中文",
+      /temperature:\s*0\.55/.test(appSrc) &&
       /珍宝海鲜/.test(appSrc) && /御宝轩/.test(appSrc) && /乐天味之楼/.test(appSrc) &&
-      /【绝对禁止】使用“这片儿”、“口碑王”/.test(appSrc));
+      /【绝对禁止】使用“这片儿”、“口碑王”/.test(appSrc) &&
+      !/字正腔圆/.test(appSrc));
 
     // T26: 根治“中文提问（北京菜有吗/粤菜/广东菜/湖北菜）被误识为西班牙语/德语（¿Hay un cajero? / Ja. / Hola, soy Guangdong）并用西语回复”（v111）：
     //   1) 协议层锁定 inputAudioTranscription.languageCodes = ["cmn-Hans-CN", "zh-CN", "en-US"] + customVocabulary 菜系词表；
@@ -1029,8 +1031,10 @@ const MODEL_TEXT = "为您推荐两个打卡点：第一家是滨海湾花园，
       /上游 Gemini Live 通道关闭 kind=\{kind\} code=/.test(mainPy) &&
       /await client\.close\(code=relay_code, message=relay_reason\)/.test(mainPy) &&
       !/elif msg\.type in \(WSMsgType\.CLOSE, WSMsgType\.CLOSING, WSMsgType\.ERROR\):\s*break\s*\n\s*async def watchdog/.test(mainPy));
-    assert("T29b app.js ws.onclose 读取 ev.code/ev.reason 并按配额/容量/普通断线差异化退避，setupComplete 清零",
-      /ws\.onclose = \(ev\) => \{[\s\S]*?const quotaHit = code === 1008 \|\| \/429\|quota\|RESOURCE_EXHAUSTED/.test(appSrc) &&
+    assert("T29b app.js ws.onclose 精确区分 idle(1008 空闲休眠) / quota / capacity / 普通断线，静默休眠且 setupComplete 清零",
+      /ws\.onclose = \(ev\) => \{[\s\S]*?const idleHit = \/inactivity\|session not found/.test(appSrc) &&
+      /const quotaHit = !idleHit && \(code === 429 \|\| \/429\|quota\|resource_exhausted/.test(appSrc) &&
+      /wsHibernated = true;/.test(appSrc) &&
       /setTimeout\(connect, delay\);/.test(appSrc) &&
       /if \(m\.setupComplete\) \{\s*ready = true;\s*wsReconnectAttempt = 0;/.test(appSrc));
     {
@@ -1121,6 +1125,196 @@ const MODEL_TEXT = "为您推荐两个打卡点：第一家是滨海湾花园，
       assert("T30d main.py 识别 interactionStatus=IN_PROGRESS 与 awaiting_tool_followup 子轮 turnComplete",
         /inter_status == "IN_PROGRESS"/.test(mainPy) &&
         /elif awaiting_tool_followup and not inter_status:/.test(mainPy));
+    }
+
+    // T31 (v123): 语音音色切换与 3.1 回退 + toolCall 并发锁 + 防二次复读(SILENT/already_spoken) + 1008 空闲休眠唤醒 + tagMaps 净化
+    {
+      // T31a: 原生大陆普通话音色注册表、resolveEffectiveVoice 3.1 回退、三端 HTML 音色下拉与缓存版本号
+      const regStart = appSrc.indexOf("const MODEL_4_LIVE =");
+      const regEnd = appSrc.indexOf("function syncModelSelectUI()", regStart);
+      const voiceStart = appSrc.indexOf("const VOICE_STORAGE_KEY =");
+      const voiceEnd = appSrc.indexOf("function syncVoiceSelectUI()", voiceStart);
+      const vCtx = { console: { log() {}, warn() {} }, localStorage: { _m: {}, getItem(k) { return this._m[k] || null; }, setItem(k, v) { this._m[k] = String(v); } } };
+      vm.createContext(vCtx);
+      vm.runInContext(
+        appSrc.slice(regStart, regEnd) + "\n" + appSrc.slice(voiceStart, voiceEnd) +
+        "\nthis.__v = { AVAILABLE_MODELS, AVAILABLE_VOICES, activeVoice, getActiveModelObj, getActiveVoiceObj, resolveEffectiveVoice };",
+        vCtx
+      );
+      const V = vCtx.__v;
+      const effG4Fast = V.resolveEffectiveVoice(V.getActiveModelObj("models/gemini-4-live"), V.getActiveVoiceObj("zh-cn-techagent-1"));
+      const effG4Think = V.resolveEffectiveVoice(V.getActiveModelObj("models/gemini-4-live#thinking"), V.getActiveVoiceObj("zh-cn-concierge-1"));
+      const effG38 = V.resolveEffectiveVoice(V.getActiveModelObj("models/gemini-3.8-live"), V.getActiveVoiceObj("zh-cn-techagent-1"));
+      const effG31 = V.resolveEffectiveVoice(V.getActiveModelObj("models/gemini-3.1-flash-live-preview"), V.getActiveVoiceObj("zh-cn-techagent-1"));
+      const effG31Aoede = V.resolveEffectiveVoice(V.getActiveModelObj("models/gemini-3.1-flash-live-preview"), V.getActiveVoiceObj("Aoede"));
+      assert("T31a 默认音色 zh-cn-techagent-1 (zh-CN)，4.0/3.8 直出原生大陆普通话，3.1 Live 自动回退 Aoede + cmn-CN",
+        V.activeVoice === "zh-cn-techagent-1" &&
+        V.AVAILABLE_VOICES.length === 3 &&
+        effG4Fast.voiceName === "zh-cn-techagent-1" && effG4Fast.languageCode === "zh-CN" && !effG4Fast.fallbackFrom &&
+        effG4Think.voiceName === "zh-cn-concierge-1" && effG4Think.languageCode === "zh-CN" && !effG4Think.fallbackFrom &&
+        effG38.voiceName === "zh-cn-techagent-1" && effG38.languageCode === "zh-CN" && !effG38.fallbackFrom &&
+        effG31.voiceName === "Aoede" && effG31.languageCode === "cmn-CN" && effG31.fallbackFrom === "zh-cn-techagent-1" &&
+        effG31Aoede.voiceName === "Aoede" && effG31Aoede.languageCode === "cmn-CN" && !effG31Aoede.fallbackFrom,
+        JSON.stringify({ effG4Fast, effG4Think, effG31 }));
+
+      assert("T31b index.html 具备三端音色下拉 (#voiceSelect/#mobileVoiceSelect/#astVoiceSelect)、4.0 Thinking Beta 标注与 v123/v98 缓存版本号",
+        /id="voiceSelect"/.test(html) &&
+        /id="mobileVoiceSelect"/.test(html) &&
+        /id="astVoiceSelect"/.test(html) &&
+        (html.match(/value="zh-cn-techagent-1" selected/g) || []).length === 3 &&
+        (html.match(/Beta/g) || []).length >= 3 &&
+        /style\.css\?v=98/.test(html) &&
+        /app\.js\?v=124/.test(html) &&
+        /duplex\.js\?v=123/.test(html) &&
+        /function switchVoice\(newVoiceId\) \{[\s\S]*?reconnectFresh\(false\);/.test(appSrc));
+
+      // T31c: toolCall 同步并发锁（在 await ASR 期间到达的 1ms 工具子轮 turnComplete 绝不误关路线卡片）
+      const hLock = makeHarness();
+      await hLock.D().start("console");
+      // 先完成一轮推荐播报，使屏幕存在 2 个候选并进入 awaitingNewModelTurn 真实态
+      await hLock.serverMsg({ serverContent: { inputTranscription: { text: "有什么中餐推荐？" } } });
+      await hLock.serverMsg({ serverContent: { outputTranscription: { text: "推荐翡翠金阁和御宝轩。" }, modelTurn: { parts: [{ inlineData: { data: hLock.pcm(200) } }] } } });
+      await hLock.serverMsg({ serverContent: { turnComplete: true } });
+      hLock.ctx.lastRecommendedOptionsList = [
+        { name: "翡翠金阁", destination: "翡翠金阁" },
+        { name: "御宝轩", destination: "御宝轩" }
+      ];
+      // toolCall 先于 inputTranscription 到达 → 触发 260ms await 等待 ASR
+      const tcPromise = hLock.serverMsg({ toolCall: { functionCalls: [{ id: "tc_race_1", name: "start_navigation", args: { destination: "翡翠金阁", travel_mode: "WALKING" } }] } });
+      // 在 await 未返回前，1ms 后工具子轮 turnComplete 到达！
+      hLock.advance(1);
+      await hLock.serverMsg({ serverContent: { turnComplete: true } });
+      assert("T31c toolCall await 期间到达的工具子轮 turnComplete 因同步并发锁不提前解锁 sceneLock",
+        hLock.g().sceneLock === true,
+        "sceneLock=" + hLock.g().sceneLock);
+      // 10ms 后 ASR 到达并唤醒 waiter
+      hLock.advance(10);
+      await hLock.serverMsg({ serverContent: { inputTranscription: { text: "去第一家，直接导航。" } } });
+      await tcPromise;
+      const exitBeforeConfirm = hLock.calls.exitNav;
+      hLock.advance(300);
+      await hLock.serverMsg({ serverContent: { outputTranscription: { text: "好的，路线已规划好。" }, modelTurn: { parts: [{ inlineData: { data: hLock.pcm(400) } }] } } });
+      assert("T31c toolCall 并发锁保护下，300ms 后确认语音到达不误调 exitNavigation 关掉路线卡片",
+        hLock.calls.exitNav === exitBeforeConfirm && hLock.g().activeDestination === "翡翠金阁",
+        "exitNav=" + hLock.calls.exitNav + " before=" + exitBeforeConfirm + " dest=" + hLock.g().activeDestination);
+
+      // T31d (v123.1 / P0-A): 严禁向 models/gemini-4-live 发送 fnRespObj.scheduling="SILENT"（上游拒绝 code=1007）；
+      // 模型在 toolCall 前已口播确认前缀时，保留 already_spoken=true 且省略 spoken_confirmation_hint，收到无 interactionStatus 的 turnComplete 立即解锁
+      const hNoDup = makeHarness();
+      await hNoDup.D().start("console");
+      hNoDup.ctx.getActiveModelObj = () => ({ id: "models/gemini-4-live#thinking", nonBlockingTools: true });
+      hNoDup.ctx.modelTranscriptMentionsDest = (m, d) => String(m || "").includes("翡翠金阁");
+      await hNoDup.serverMsg({ serverContent: { inputTranscription: { text: "带我去翡翠金阁" } } });
+      await hNoDup.serverMsg({ serverContent: { outputTranscription: { text: "没问题，马上为您规划前往翡翠金阁的步行路线。" }, modelTurn: { parts: [{ inlineData: { data: hNoDup.pcm(300) } }] } } });
+      const sentBeforeTc = hNoDup.ws.sent.length;
+      await hNoDup.serverMsg({ toolCall: { functionCalls: [{ id: "tc_nodup_think", name: "start_navigation", args: { destination: "翡翠金阁", travel_mode: "WALKING" } }] } });
+      const thinkResp = hNoDup.ws.sent.slice(sentBeforeTc).find(f => f.toolResponse);
+      const thinkFn = thinkResp && thinkResp.toolResponse.functionResponses[0];
+      const hasSchedulingAssign = appSrc.split("\n").some(l => !l.trim().startsWith("//") && /\.scheduling\s*=/.test(l));
+      assert("T31d Thinking 模式口播后再发 toolCall → 绝不发 scheduling='SILENT'（防 1007），保留 already_spoken=true 且省略 spoken_confirmation_hint",
+        Boolean(thinkFn && !thinkFn.scheduling && !hasSchedulingAssign &&
+          thinkFn.response && thinkFn.response.result && thinkFn.response.result.already_spoken === true && !thinkFn.response.result.spoken_confirmation_hint),
+        JSON.stringify(thinkFn));
+      // 紧接着服务端发送 turnComplete (无 interactionStatus) 应立即解锁，不卡 6s timeout
+      await hNoDup.serverMsg({ serverContent: { turnComplete: true } });
+      assert("T31d already_spoken=true 后收到 turnComplete 立即解锁 sceneLock 与 voiceTurnOpen",
+        hNoDup.g().sceneLock === false && hNoDup.D().voiceTurnOpen === false);
+
+      // T31i (v123.1 / P0-B): 完整复现现网 A6/C6/D6 事故：
+      // 模型句中仅开口说“好的，马上为您”就发 toolCall(WALKING) → 吐完首段店名并 turnComplete #1 → +380ms 服务端吐出第 2 段确认语音（无新用户发言）
+      // 严禁调 exitNavigation() / 清空 currentModelTranscript / resetDispatchState()，保留 WALKING 路线卡片与首段店名字幕！
+      const hMidBurst = makeHarness();
+      await hMidBurst.D().start("console");
+      hMidBurst.ctx.getActiveModelObj = () => ({ id: "models/gemini-4-live", nonBlockingTools: false });
+      await hMidBurst.serverMsg({ serverContent: { inputTranscription: { text: "去第一家，直接导航。" } } });
+      await hMidBurst.serverMsg({ serverContent: { outputTranscription: { text: "好的，马上为您" }, modelTurn: { parts: [{ inlineData: { data: hMidBurst.pcm(200) } }] } } });
+      const sentBeforeMidTc = hMidBurst.ws.sent.length;
+      await hMidBurst.serverMsg({ toolCall: { functionCalls: [{ id: "tc_mid_1", name: "start_navigation", args: { destination: "翡翠金阁", travel_mode: "WALKING" } }] } });
+      const midResp = hMidBurst.ws.sent.slice(sentBeforeMidTc).find(f => f.toolResponse);
+      const midFn = midResp && midResp.toolResponse.functionResponses[0];
+      assert("T31i 句中仅说完导航前缀就发 toolCall → 省略 spoken_confirmation_hint 并带 already_spoken=true（无 scheduling）",
+        Boolean(midFn && !midFn.scheduling && midFn.response && midFn.response.result && midFn.response.result.already_spoken === true && !midFn.response.result.spoken_confirmation_hint),
+        JSON.stringify(midFn));
+      await hMidBurst.serverMsg({ serverContent: { outputTranscription: { text: "规划前往翡翠金阁的步行路线。" }, modelTurn: { parts: [{ inlineData: { data: hMidBurst.pcm(300) } }] } } });
+      await hMidBurst.serverMsg({ serverContent: { turnComplete: true } });
+      const exitBeforeBurst = hMidBurst.calls.exitNav;
+      const resetBeforeBurst = hMidBurst.calls.resetDispatch;
+      hMidBurst.advance(380);
+      await hMidBurst.serverMsg({ serverContent: { outputTranscription: { text: "好的，马上为您规划前往" }, modelTurn: { parts: [{ inlineData: { data: hMidBurst.pcm(300) } }] } } });
+      assert("T31i turnComplete #1 后 +380ms 续播绝不调 exitNavigation / resetDispatchState，完整保留 WALKING 卡片与翡翠金阁首段字幕",
+        hMidBurst.calls.exitNav === exitBeforeBurst &&
+        hMidBurst.calls.resetDispatch === resetBeforeBurst &&
+        hMidBurst.g().activeDestination === "翡翠金阁" &&
+        hMidBurst.g().selectedTravelMode === "WALKING" &&
+        hMidBurst.g().currentModelTranscript.includes("翡翠金阁"),
+        `exitNav=${hMidBurst.calls.exitNav}/${exitBeforeBurst} reset=${hMidBurst.calls.resetDispatch}/${resetBeforeBurst} dest=${hMidBurst.g().activeDestination} mode=${hMidBurst.g().selectedTravelMode} text=${hMidBurst.g().currentModelTranscript}`);
+      await hMidBurst.serverMsg({ serverContent: { turnComplete: true } });
+      assert("T31i 第 2 段确认语音 turnComplete #2 正常解锁 sceneLock",
+        hMidBurst.g().sceneLock === false && hMidBurst.g().activeDestination === "翡翠金阁");
+      // 随后新用户开口提问（即使距 toolResponse < 6s），必须正常清场关闭旧导航卡片
+      hMidBurst.advance(1000);
+      await hMidBurst.serverMsg({ serverContent: { inputTranscription: { text: "附近有什么咖啡？" } } });
+      assert("T31i 新用户提问到达后正常清场关闭上一轮导航卡片",
+        hMidBurst.calls.exitNav === exitBeforeBurst + 1 && hMidBurst.g().activeDestination === "");
+
+      // T31j (v123.1 / P0-B 竞态): 同轮尾段 inputTranscription 晚于 toolCall 到达时，绝不能解除 P0-B 续播保护
+      const hLateAsr = makeHarness();
+      await hLateAsr.D().start("console");
+      await hLateAsr.serverMsg({ serverContent: { inputTranscription: { text: "去第一家" } } });
+      await hLateAsr.serverMsg({ serverContent: { outputTranscription: { text: "没问题，为您" }, modelTurn: { parts: [{ inlineData: { data: hLateAsr.pcm(150) } }] } } });
+      await hLateAsr.serverMsg({ toolCall: { functionCalls: [{ id: "tc_mid_2", name: "start_navigation", args: { destination: "御宝轩", travel_mode: "WALKING" } }] } });
+      // 同一轮的尾段 ASR 分片晚到（turnComplete #1 尚未到达）
+      await hLateAsr.serverMsg({ serverContent: { inputTranscription: { text: "，直接导航。" } } });
+      await hLateAsr.serverMsg({ serverContent: { outputTranscription: { text: "规划前往御宝轩的步行路线。" }, modelTurn: { parts: [{ inlineData: { data: hLateAsr.pcm(250) } }] } } });
+      await hLateAsr.serverMsg({ serverContent: { turnComplete: true } });
+      const exitBeforeLateBurst = hLateAsr.calls.exitNav;
+      hLateAsr.advance(400);
+      await hLateAsr.serverMsg({ serverContent: { outputTranscription: { text: "路线已为您规划好。" }, modelTurn: { parts: [{ inlineData: { data: hLateAsr.pcm(250) } }] } } });
+      assert("T31j 同轮尾段 ASR 晚于 toolCall 到达时不误解除续播保护，+400ms 续播仍保留御宝轩 WALKING 路线",
+        hLateAsr.calls.exitNav === exitBeforeLateBurst &&
+        hLateAsr.g().activeDestination === "御宝轩" &&
+        hLateAsr.g().selectedTravelMode === "WALKING" &&
+        hLateAsr.g().currentModelTranscript.includes("御宝轩"),
+        `exitNav=${hLateAsr.calls.exitNav}/${exitBeforeLateBurst} dest=${hLateAsr.g().activeDestination} mode=${hLateAsr.g().selectedTravelMode}`);
+
+      // Fast 模式先发 toolCall（未口播）→ 保留 spoken_confirmation_hint
+      const hFastHint = makeHarness();
+      await hFastHint.D().start("console");
+      hFastHint.ctx.getActiveModelObj = () => ({ id: "models/gemini-4-live", nonBlockingTools: false });
+      await hFastHint.serverMsg({ serverContent: { inputTranscription: { text: "带我去松发肉骨茶" } } });
+      const sentBeforeFastTc = hFastHint.ws.sent.length;
+      await hFastHint.serverMsg({ toolCall: { functionCalls: [{ id: "tc_fast_hint", name: "start_navigation", args: { destination: "松发肉骨茶", travel_mode: "WALKING" } }] } });
+      const fastResp = hFastHint.ws.sent.slice(sentBeforeFastTc).find(f => f.toolResponse);
+      const fastFn = fastResp && fastResp.toolResponse.functionResponses[0];
+      assert("T31e Fast 模式先发 toolCall（未口播）→ 保留 spoken_confirmation_hint 且无 scheduling='SILENT'",
+        Boolean(fastFn && !fastFn.scheduling && fastFn.response && fastFn.response.result && fastFn.response.result.spoken_confirmation_hint),
+        JSON.stringify(fastFn));
+
+      // T31f: 空闲休眠后开麦懒唤醒 + onToolFollowupTimeout 同步复位 duplex 状态 + tagMaps 不再在 prepareRouteAndModeSelection 强显
+      const hWake = makeHarness();
+      hWake.ws.readyState = 3; // CLOSED (hibernated)
+      await hWake.D().start("console");
+      assert("T31f WebSocket 休眠关闭时点击开麦自动调用 reconnectFresh(true) 懒唤醒",
+        hWake.calls.reconnect.length === 1 && hWake.calls.reconnect[0] === true,
+        "reconnect=" + JSON.stringify(hWake.calls.reconnect));
+
+      hWake.D().voiceTurnOpen = true;
+      hWake.D().interactionInProgress = true;
+      hWake.D().toolSubTurnInProgress = true;
+      hWake.D().awaitingToolFollowupUntil = Date.now() + 2000;
+      hWake.D().turnReplyStarted = true;
+      hWake.D().onToolFollowupTimeout();
+      assert("T31g DuplexVoice.onToolFollowupTimeout 同步复位 interactionInProgress/toolSubTurnInProgress/voiceTurnOpen",
+        hWake.D().interactionInProgress === false && hWake.D().toolSubTurnInProgress === false && hWake.D().voiceTurnOpen === false);
+
+      const prepStart = appSrc.indexOf("async function prepareRouteAndModeSelection(");
+      const prepEnd = appSrc.indexOf("async function calculateModeRoute(", prepStart);
+      const prepBody = appSrc.slice(prepStart, prepEnd);
+      assert("T31h prepareRouteAndModeSelection 不再无条件强显 tagMaps，且 sc.groundingMetadata 受 lateAudioGate 守卫，Places >6km 自动重检",
+        !/\$\("tagMaps"\)\.classList\.remove\("hidden"\)/.test(prepBody) &&
+        /if \(sc\.groundingMetadata && !\(typeof lateAudioGate !== "undefined" && lateAudioGate && lateAudioGate\.active/.test(appSrc) &&
+        /haversineMeters\(currentCity\.coords, resolvedDestTarget\)/.test(prepBody) &&
+        /firstDist > 6000/.test(prepBody));
     }
   }
 

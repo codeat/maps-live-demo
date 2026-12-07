@@ -16,7 +16,14 @@ import time
 import re
 import argparse
 from datetime import datetime
-from logger import TEXT_LOG_PATH, JSONL_LOG_PATH, get_recent_logs, get_recent_events
+from logger import (
+    TEXT_LOG_PATH,
+    JSONL_LOG_PATH,
+    get_recent_logs,
+    get_recent_events,
+    category_matches_line,
+    level_matches_line,
+)
 
 TS_REGEX = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d{1,6})?)\]")
 
@@ -60,7 +67,7 @@ def format_and_colorize(line: str, prev_dt: datetime = None, show_delta: bool = 
         rest = line
 
     # 针对不同事件和错误级别着色 rest 部分
-    if "[ERROR]" in rest:
+    if "[ERROR]" in rest or "[CRITICAL]" in rest:
         rest_styled = f"\033[31;1m{rest}\033[0m"
     elif "[WARN]" in rest or "[WARNING]" in rest:
         rest_styled = f"\033[33;1m{rest}\033[0m"
@@ -101,14 +108,14 @@ def main():
     if args.nav:
         category = "NAVIGATION"
     elif args.tools:
-        category = "TOOL_CALL"
+        category = ("TOOL_CALL", "TOOL_RESP")
     elif args.voice:
         category = "VOICE"
-    
+
     level = "WARN" if args.errors else None
 
     if args.json:
-        events = get_recent_events(limit=args.limit, category=category)
+        events = get_recent_events(limit=args.limit, category=category, level=level)
         import json
         print(json.dumps(events, indent=2, ensure_ascii=False))
         return
@@ -135,9 +142,9 @@ def main():
                     line = f.readline()
                     if line:
                         s = line.rstrip("\r\n")
-                        if category and f"[{category}]" not in s:
+                        if not category_matches_line(s, category):
                             continue
-                        if level and f"[{level}]" not in s and "[ERROR]" not in s:
+                        if not level_matches_line(s, level):
                             continue
                         formatted, tail_dt = format_and_colorize(s, prev_dt=tail_dt, show_delta=args.delta)
                         print(formatted, flush=True)

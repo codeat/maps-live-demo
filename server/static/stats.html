@@ -117,7 +117,8 @@
       <h2>大模型用量分布 <span class="tag">Gemini Live</span></h2>
       <table><thead><tr>
         <th>模型</th><th class="num">会话数</th><th class="num">语音(分)</th>
-        <th class="num">提问</th><th class="num">工具调用</th><th class="num">打断</th><th class="num">均时长(s)</th>
+        <th class="num">提问</th><th class="num">回复</th><th class="num">工具调用</th>
+        <th class="num">搜索</th><th class="num">打断</th><th class="num">均时长(s)</th>
       </tr></thead><tbody id="tbModel"></tbody></table>
     </div>
     <div class="card">
@@ -232,8 +233,9 @@ function render(d) {
   fill("tbModel", d.by_model, m => `<tr>
     <td><span class="pill blue">${esc(m.model.replace("models/", ""))}</span></td>
     <td class="num">${m.sessions}</td><td class="num">${m.voice_minutes}</td>
-    <td class="num">${m.user_turns}</td><td class="num">${m.tool_calls}</td>
-    <td class="num">${m.interrupts}</td><td class="num">${m.avg_duration_s}</td></tr>`, 7);
+    <td class="num">${m.user_turns}</td><td class="num">${m.model_turns ?? 0}</td>
+    <td class="num">${m.tool_calls}</td><td class="num">${m.searches ?? 0}</td>
+    <td class="num">${m.interrupts}</td><td class="num">${m.avg_duration_s}</td></tr>`, 9);
 
   const maxCall = Math.max(1, ...(d.by_endpoint || []).map(e => e.calls));
   fill("tbEndpoint", d.by_endpoint, e => `<tr>

@@ -297,6 +297,10 @@
     track.onended = () => { if (D.micOn) stop(true); };
 
     D.micOn = true; D.starting = false;
+    // v123: 若 WebSocket 因 1008 空闲超时已进入静默休眠，开麦瞬间自动懒重连唤醒
+    if (!wsOpen() && typeof reconnectFresh === "function") {
+      try { reconnectFresh(true); } catch (e) {}
+    }
     D.echoFloor = Math.max(D.echoFloor || 0, 0.01);
     D.noiseFloor = Math.max(D.noiseFloor || 0, 0.003);
     D.gateOpen = false; D.speechRun = 0; D.preRoll = []; D.hardCutDone = false;
@@ -623,6 +627,13 @@
     D.awaitingToolFollowupUntil = 0;
     D.toolFollowupSeenOutput = false;
   };
+  D.onToolFollowupTimeout = function () {
+    D.interactionInProgress = false;
+    D.toolSubTurnInProgress = false;
+    D.awaitingToolFollowupUntil = 0;
+    D.toolFollowupSeenOutput = false;
+    endVoiceTurn("tool_followup_timeout");
+  };
 
   D.onServerMessage = function (m) {
     if (!m) return;
@@ -683,7 +694,7 @@
       D.toolSubTurnInProgress = false;
     }
     if (sc.turnComplete) {
-      const isToolSubTurn = !D.toolFollowupSeenOutput && D.awaitingToolFollowupUntil > Date.now();
+      const isToolSubTurn = sc.interactionStatus !== "IDLE" && !D.toolFollowupSeenOutput && D.awaitingToolFollowupUntil > Date.now();
       if (sc.interactionStatus === "IN_PROGRESS" || isToolSubTurn) {
         // Gemini 4 Live：深度思考过渡语（interactionStatus=IN_PROGRESS）或极速模式 toolCall 后的工具子轮结束，保持当前语音轮不提前关闭
         D.interactionInProgress = true;
@@ -880,6 +891,14 @@
       // 真人新话语开始：若仍挂着“回声轮静音门”，解除（用户此刻要听的是对这句话的回复）
       try { if (typeof clearLateAudioGate === "function") clearLateAudioGate("user_turn"); } catch (e) {}
     }
+    // v123 (P0-1): 语音发起全新推荐/换话题查询时清空上一轮遗留目的地缓存，防止跨话题截胡（如 7-Eleven 污染百丽宫中餐）
+    try {
+      if (typeof lastRecommendedDestination !== "undefined" &&
+          /(?:推荐|有什么|有没有|找几个|找几家|有哪些|热门打卡|特色美食|周边|附近有)/.test(D.turnAsr) &&
+          !/(?:去第|第\s*[一二三123１２３]\s*[家个处座间]|(?:前面|后面)(?:那|一)?家|导航过去|去那|走吧)/.test(D.turnAsr)) {
+        lastRecommendedDestination = "";
+      }
+    } catch (e) {}
     try { currentUserTranscript = D.turnAsr; } catch (e) {}
     try { broadcastUserTranscript(D.turnAsr); } catch (e) {}
   }

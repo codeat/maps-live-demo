@@ -18,11 +18,49 @@ function remoteLog(level, category, message, extra = {}) {
 function sanitizeDestinationName(name) {
   if (!name || typeof name !== "string") return "";
   return name
-    .replace(/[*_~`"“”'‘’#]/g, " ")
+    .replace(/[*_~`"“”'‘’「」『』《》#]/g, " ")
     .replace(/^[^一-龥぀-ヿ가-힯A-Za-z0-9]+/, "")
-    .replace(/[\s，。！？；、,.!?;:：]+$/, "")
+    .replace(/[\s，。！？；、,.!?;:：·]+$/, "")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+// 动态出行方式解析（供 SmartNav 等兜底链路使用，杜绝硬编码 DRIVING）
+function inferTravelMode(uText, mText) {
+  const pick = (s) => {
+    if (!s) return "";
+    if (/(?:步行|走路|走过去|走着去|徒步|散步过去|\bwalking\b)/i.test(s)) return "WALKING";
+    if (/(?:骑行|骑车|单车|自行车|\bbicycling\b)/i.test(s)) return "BICYCLING";
+    if (/(?:开车|驾车|自驾|打车|\bdriving\b)/i.test(s)) return "DRIVING";
+    return "";
+  };
+  const uMode = pick(String(uText || ""));
+  if (uMode) return uMode;
+  const cleanM = String(mText || "").replace(
+    /(?:想|是)?(?:开车|驾车|步行|走路|骑车|骑行)[、，,\s]*(?:还是|或者|或)?(?:开车|驾车|步行|走路|骑车|骑行)(?:[、，,\s]*(?:还是|或者|或)?(?:开车|驾车|步行|走路|骑车|骑行))?[去呢吗？?]?/g,
+    ""
+  );
+  return pick(cleanM) || "DRIVING";
+}
+
+function modelTranscriptMentionsDest(mText, dest) {
+  if (!mText || !dest) return false;
+  const normM = String(mText).toLowerCase().replace(/[\s\-·「」『』《》"“”'‘’()（）]/g, "");
+  const primary = sanitizeDestinationName(String(dest).replace(/[（(][^()（）]*[)）]/g, "")).toLowerCase().replace(/[\s\-·]/g, "");
+  if (primary.length >= 2 && normM.includes(primary)) return true;
+  const full = sanitizeDestinationName(dest).toLowerCase().replace(/[\s\-·]/g, "");
+  return full.length >= 2 && normM.includes(full);
+}
+
+function haversineMeters(a, b) {
+  if (!a || !b || typeof a.lat !== "number" || typeof a.lng !== "number" || typeof b.lat !== "number" || typeof b.lng !== "number") return 0;
+  const R = 6371000;
+  const toRad = (d) => d * Math.PI / 180;
+  const dLat = toRad(b.lat - a.lat);
+  const dLng = toRad(b.lng - a.lng);
+  const s1 = Math.sin(dLat / 2), s2 = Math.sin(dLng / 2);
+  const h = s1 * s1 + Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * s2 * s2;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
 }
 
 // ---------------- 严格目的地有效性校验 (防量词、泛词与跨国漂移) ----------------
@@ -373,9 +411,13 @@ const ECHO_TURN_MUTE_MS = 15000;       // 回声轮静音上限（正常由该�
 let duplexSetupActive = false;         // 本连接 setup 是否启用了服务端 VAD（决定 realtimeText 是否需要 activityStart/End）
 let expectedUiFc = null;               // 界面操作后预期模型回调的 start_navigation（去重日志用）
 const lateAudioGate = { active: false, reason: "", until: 0, untilTurnComplete: false, dropped: 0, armed: 0 };
+let lastNavToolRespTs = 0;
+let newUserTurnSinceNavTool = true;
 if (typeof window !== "undefined") {
   window.__awaitingNewModelTurn = false;
   window.__newModelTurnStarted = false;
+  window.__lastNavToolRespTs = 0;
+  window.__newUserTurnSinceNavTool = true;
 }
 function markModelBoundaryCleared() {
   if (typeof window !== "undefined") {
@@ -390,6 +432,17 @@ function prepareFreshModelTurnIfNeeded() {
   // 在首帧新模型输出前做无损清场（绝不调 stopAllAudioPlayback），并标记新回复已开流，防止迟到的 inputTranscription 误杀新声音！
   const userTurnAlreadyOpen = !!(window.DuplexVoice && window.DuplexVoice.voiceTurnOpen);
   if (!userTurnAlreadyOpen) {
+    // v123.1 (P0-B): Gemini 4 Live 句中发 toolCall 后常在 turnComplete #1 后 +359~421ms 因 toolResponse 吐出第 2 段确认语音，
+    // 中间无任何新用户发言；严禁在此处 exitNavigation() / 清空 currentModelTranscript / resetDispatchState()，
+    // 否则会误关刚规划好的 WALKING 路线卡片并触发 SmartNav 降级 DRIVING / 吞掉首段店名字幕！
+    if (!newUserTurnSinceNavTool && activeDestination && lastNavToolRespTs > 0 && (Date.now() - lastNavToolRespTs) < 6000) {
+      lastNavToolRespTs = 0;
+      newUserTurnSinceNavTool = true;
+      window.__lastNavToolRespTs = 0;
+      window.__newUserTurnSinceNavTool = true;
+      sceneLock = true;
+      return;
+    }
     window.__newModelTurnStarted = true;
     if (window.DuplexVoice && typeof window.DuplexVoice.noteModelText === "function" && currentModelTranscript) {
       try { window.DuplexVoice.noteModelText(currentModelTranscript); } catch (e) {}
@@ -441,9 +494,11 @@ function shouldDropLateAudio() {
 // 四路打断统一入口。返回：上一轮是否仍在进行（即是否布置了迟到帧门）
 function bargeIn(reason) {
   const turnOpen = !!sceneLock;
+  newUserTurnSinceNavTool = true;
   if (typeof window !== "undefined") {
     window.__awaitingNewModelTurn = false;
     window.__newModelTurnStarted = false;
+    window.__newUserTurnSinceNavTool = true;
   }
   stopAllAudioPlayback();
   if (turnOpen) armLateAudioGate(reason);
@@ -941,7 +996,7 @@ function updateAllMicButtons(recording) {
     $("mobTalkLabel").textContent = (recording && scope === "mobile") ? "正在收听… (停顿约2s自动发送)" : "点击语音说话";
   }
   if ($("mobAssistantState")) {
-    const mObj = (typeof getActiveModelObj === "function") ? getActiveModelObj() : { shortName: "Gemini 3.8 Live" };
+    const mObj = (typeof getActiveModelObj === "function") ? getActiveModelObj() : { shortName: "Gemini 4 Live" };
     $("mobAssistantState").textContent = (recording && scope === "mobile") ? "🎙️ 正在实时收听… (说话停顿约2秒自动发送)" : `${mObj.shortName} 待命中 · 点击下方按钮说话`;
   }
   if ($("astListeningText")) {
@@ -1123,7 +1178,7 @@ function broadcastTravelMode(mode) {
   }
   if ($("hudModeIndicator")) {
     const isPaused = simState.paused;
-    const mObj = (typeof getActiveModelObj === "function") ? getActiveModelObj() : { shortName: "Gemini 3.8 Live" };
+    const mObj = (typeof getActiveModelObj === "function") ? getActiveModelObj() : { shortName: "Gemini 4 Live" };
     $("hudModeIndicator").textContent = isPaused 
       ? `${mObj.shortName.toUpperCase()} · ⏸️ ${modeObj.name.toUpperCase()} (PAUSED)`
       : `${mObj.shortName.toUpperCase()} · ${modeObj.icon} ${modeObj.name.toUpperCase()} HUD`;
@@ -1288,16 +1343,18 @@ const AVAILABLE_MODELS = [
     shortName: "Gemini 4 Live",
     tag: "4.0 Live",
     supportsMapsTool: false,
+    supportsNativeZhVoice: true,
     thinkingLevel: "MINIMAL",
     nonBlockingTools: false
   },
   {
     id: MODEL_4_THINKING,
     apiModel: MODEL_4_LIVE,
-    name: "Gemini 4 Live Thinking (深度思考)",
-    shortName: "Gemini 4 Thinking",
-    tag: "4.0 Thinking",
+    name: "Gemini 4 Live Thinking (深度思考 · Beta)",
+    shortName: "Gemini 4 Thinking (Beta)",
+    tag: "4.0 Thinking Beta",
     supportsMapsTool: false,
+    supportsNativeZhVoice: true,
     thinkingLevel: "LOW",
     nonBlockingTools: true
   },
@@ -1308,6 +1365,7 @@ const AVAILABLE_MODELS = [
     shortName: "Gemini 3.8 Live",
     tag: "3.8 Live",
     supportsMapsTool: false,
+    supportsNativeZhVoice: true,
     thinkingLevel: null,
     nonBlockingTools: false
   },
@@ -1318,6 +1376,7 @@ const AVAILABLE_MODELS = [
     shortName: "Gemini 3.8 Thinking",
     tag: "3.8 Thinking",
     supportsMapsTool: false,
+    supportsNativeZhVoice: true,
     thinkingLevel: "LOW",
     nonBlockingTools: true
   },
@@ -1328,6 +1387,7 @@ const AVAILABLE_MODELS = [
     shortName: "Gemini 3.1 Live",
     tag: "3.1 Live",
     supportsMapsTool: true,
+    supportsNativeZhVoice: false,
     thinkingLevel: null,
     nonBlockingTools: false
   }
@@ -1403,6 +1463,74 @@ function switchModel(newModelId) {
   showVoiceToast(`已切换至大模型: ${obj.shortName}`);
 
   // 切模型时清空旧模型会话续接句柄，避免跨模型携带旧 handle 建连失败
+  reconnectFresh(false);
+}
+
+// ========================================================
+// v123: 原生大陆普通话音色注册表与三端音色切换器 (localStorage: maps_live_voice)
+//   · zh-cn-techagent-1 / zh-cn-concierge-1 为 /v1beta/voices 原生大陆普通话音色，
+//     实测 100% 兼容 4.0 Fast / 4.0 Thinking / 3.8 Live；
+//   · 3.1 Flash Live 实测返回 1007 不支持 zh-cn-*，connect() 自动平滑回退到 Aoede + cmn-CN。
+// ========================================================
+const VOICE_STORAGE_KEY = "maps_live_voice";
+const DEFAULT_VOICE_ID = "zh-cn-techagent-1";
+const AVAILABLE_VOICES = [
+  { id: "zh-cn-techagent-1", name: "🎙️ 女声 (自然普通话)", shortName: "女声", lang: "zh-CN", nativeZh: true },
+  { id: "zh-cn-concierge-1", name: "🎙️ 男声 (沉稳礼宾)", shortName: "男声", lang: "zh-CN", nativeZh: true },
+  { id: "Aoede",             name: "🎙️ Aoede (轻快双语)", shortName: "Aoede", lang: "cmn-CN", nativeZh: false }
+];
+
+let activeVoice = DEFAULT_VOICE_ID;
+try {
+  if (typeof localStorage !== "undefined") {
+    const storedVoice = localStorage.getItem(VOICE_STORAGE_KEY);
+    if (storedVoice && AVAILABLE_VOICES.some(v => v.id === storedVoice)) {
+      activeVoice = storedVoice;
+    } else {
+      localStorage.setItem(VOICE_STORAGE_KEY, DEFAULT_VOICE_ID);
+    }
+  }
+} catch (e) {
+  activeVoice = DEFAULT_VOICE_ID;
+}
+
+function getActiveVoiceObj(id) {
+  const vid = id || activeVoice;
+  return AVAILABLE_VOICES.find(v => v.id === vid) || AVAILABLE_VOICES[0];
+}
+
+function resolveEffectiveVoice(modelObj, voiceObj) {
+  const v = voiceObj || getActiveVoiceObj();
+  if (modelObj && modelObj.supportsNativeZhVoice === false && v.nativeZh) {
+    return { voiceName: "Aoede", languageCode: "cmn-CN", fallbackFrom: v.id };
+  }
+  return { voiceName: v.id, languageCode: v.lang || "zh-CN", fallbackFrom: null };
+}
+
+function syncVoiceSelectUI() {
+  const cur = activeVoice;
+  if ($("voiceSelect") && $("voiceSelect").value !== cur) $("voiceSelect").value = cur;
+  if ($("astVoiceSelect") && $("astVoiceSelect").value !== cur) $("astVoiceSelect").value = cur;
+  if ($("mobileVoiceSelect") && $("mobileVoiceSelect").value !== cur) $("mobileVoiceSelect").value = cur;
+}
+
+function switchVoice(newVoiceId) {
+  if (!newVoiceId || !AVAILABLE_VOICES.some(v => v.id === newVoiceId)) return;
+  activeVoice = newVoiceId;
+  try {
+    localStorage.setItem(VOICE_STORAGE_KEY, newVoiceId);
+  } catch (e) {}
+  syncVoiceSelectUI();
+  const vObj = getActiveVoiceObj(newVoiceId);
+  const mObj = getActiveModelObj(activeModel);
+  const eff = resolveEffectiveVoice(mObj, vObj);
+  console.log(`[Voice] 切换音色为: ${vObj.name} (${eff.voiceName}, lang=${eff.languageCode})`);
+  if (eff.fallbackFrom) {
+    showVoiceToast(`已选 ${vObj.shortName}（${mObj.shortName} 自动回退 Aoede）`);
+  } else {
+    showVoiceToast(`已切换语音音色: ${vObj.shortName}`);
+  }
+  // speechConfig 仅在 setup 生效且旧续接句柄可能锁定原音色，清句柄平滑重连
   reconnectFresh(false);
 }
 
@@ -2143,6 +2271,13 @@ const CANONICAL_LANDMARKS = [
     address: "290 Orchard Rd, #05-22 Paragon, Singapore 238859"
   },
   {
+    // 百丽宫购物中心 (Paragon Shopping Centre) —— 放在翡翠金阁之后，确保“百丽宫翡翠金阁”优先命中具体餐厅
+    pattern: /(?:百丽宫|Paragon(?:\s+Shopping\s+Centre)?)/i,
+    name: "百丽宫 (Paragon Shopping Centre)",
+    target: { lat: 1.3039, lng: 103.8358 },
+    address: "290 Orchard Rd, Singapore 238859"
+  },
+  {
     // 华厅餐厅 (乌节大酒店 Orchard Hotel)
     pattern: /(?:华厅餐厅|华厅|Hua Ting)/i,
     name: "华厅餐厅 (Hua Ting Restaurant · 乌节大酒店)",
@@ -2232,57 +2367,68 @@ function connect() {
     const landmark = currentCity.pickupLandmark || currentCity.name;
     const regionName = currentCity.name;
     const addr = currentCity.address || "";
-    const sysPrompt = `你是亲切自然、熟悉本地美食与出行的中文智能语音助手。工具含 Google Search、Google Maps 及 start_navigation。
-【一、仅限中英双语与纯正自然普通话发音铁律（彻底杜绝西语/德语等外语误回复）】
-- 【100% 中文普通话回复铁律（严禁外语回复）】：用户母语为中文，全程只会说【中文普通话】（偶有少量英语单词），【绝对不会说西班牙语、德语、法语等小语种】！除非用户明确要求翻译句子，否则你的语音与文字回复【必须 100% 使用简体中文普通话】，【绝对禁止】输出任何西班牙语（如“Sí, en los centros comerciales...”、“No hay restaurantes...”、“¿Le gustaría...?”）、德语（“Ja”）或其他外语！
-- 【字正腔圆、自然平实】：全程使用纯正、标准、温和自然的普通话（声调平稳清晰，像日常面对面朋友交谈一样自然顺耳），不加寒暄套话，每次控制在 2~3 句简短口语（约 40~70 字）。
-- 【严禁怪异网络词与儿化腔】：【绝对禁止】使用“这片儿”、“口碑王”、“超绝”、“翻牌子”、“地道好味”、“宝藏店”、“前者…后者…”、“得嘞”等生硬怪异词汇或做作腔调！
-- 【优先使用中文店名（严禁中英夹杂带偏普通话口音）】：
-  1) 凡是有中文名或通用中文译名的餐厅、商场、地标（尤其是中餐厅、新加坡/华人名店、知名连锁），在语音播报中【必须一律使用纯中文名称】！例如：必须说“珍宝海鲜”（严禁说 Jumbo Seafood）、说“御宝轩”或“御宝至尊烤鸭店”（严禁说 Imperial Treasure）、说“同乐经典”（严禁说 TungLok Signatures）、说“乐天味之楼”（严禁说 Taste Paradise）、说“翡翠金阁”（严禁说 Crystal Jade）、说“鼎泰丰”、“莆田”、“华厅餐厅”、“夏宫”、“江南春”、“松发肉骨茶”、“亚华肉骨茶”、“发起人肉骨茶”、“巴沙咖啡”（严禁说 Bacha Coffee）、“义安城”、“百丽宫”。
-  2) 即便是没有中文名的纯西餐厅（如法餐 Les Amis、Odette，西班牙菜 La Tapería），【绝对禁止】在店名后面连读英文路名或商圈后缀（例如只说“乌节路的 Merci Marcel”或“Les Amis”，严禁连读成“Merci Marcel Orchard”或“Bistro du Vin Singapore”），防止英文词汇带偏后续普通话发音！
-- 【自然变换推荐句式（相邻两轮不重复同一种开头，同时保留清晰店名供界面生成按键）】：
-  推荐 2 家地点时，在以下三种平实自然的日常口语中轮换使用：
-  · 表达 1（一家是+另一家是）：“附近有两家很不错的[品类]，一家是[店名A]，[一句自然特色，如胡椒味汤头很浓郁]；另一家是[店名B]，[一句自然特色]，您想去哪家？”
-  · 表达 2（推荐试试+或者去）：“如果想吃[品类]，推荐试试[店名A]，他家的[招牌菜]很出名；或者去[店名B]，[特色]也很棒，看您更喜欢哪家？”
-  · 表达 3（可以先去+也可以去）：“离这儿不远有两家高分好店，可以先去[店名A]，尝尝[招牌]；也可以去[店名B]，[特色]很受欢迎，去哪家我帮您导航？”
-  （注意：【绝对不要】在语音末尾朗读“推荐选项：A、B”标签，界面会自动从店名提取一键导航按钮）。
-
-【二、美食/地点追问消歧、中文地方菜系覆盖与抗外语幻觉铁律】
-- 【中文短句防外语谐音误听（“北京菜有吗”严禁当成西语“cajero”）】：
-  1) 当用户问“北京菜有吗？”（或因短音频被误听为西班牙语谐音“¿Hay un cajero?”、“cajero”）：100% 是在问附近有没有【北京菜/京味菜/北京烤鸭】（【绝对禁止】当成西班牙语 ATM 取款机！），立即用中文推荐乌节路附近的京味名店，如百丽宫的“御宝至尊烤鸭店”（招牌正宗北京片皮鸭）和义安城的“同乐经典”（招牌北京烤鸭与传统京菜）。
-  2) 当用户问“粤菜”、“那广东菜呢？”（或被误听为“Ja.”、“Hola, soy Guangdong”）：100% 是在问【粤菜/广东菜】，立即用中文推荐“御宝轩”、“华厅餐厅”、“翡翠金阁”或“夏宫”。
-  3) 当用户问“我想吃湖北菜”、“川菜”、“湘菜”、“本帮菜”等中国地方菜系：优先用中文推荐附近对应的中餐厅或风味相近的川湘/江浙名店（如乌节路的“湘香湖南菜”、“农耕记”、百丽宫的“翡翠金阁”或义安城的“御宝轩”、“同乐经典”），【绝对禁止】用西班牙语或外语回答！
-  4) 【同音字“香菜 = 湘菜（湖南菜）”铁律】：当用户在探店/问菜系时被识别为“有没有香菜？”、“香菜有吗？”、“我想吃香菜”（未明确说“不要/不吃/免香菜”），因“湘菜”与“香菜”拼音四声完全相同（xiāng cài），100% 是在问【湘菜（湖南菜）】餐厅推荐（如“湘香湖南菜”或“农耕记”），【绝对禁止】当成调味蔬菜“香菜（芫荽）”去解释菜里能不能不放香菜！
-  5) 【双讲擦音弱化与多轮菜系声学消歧】：当用户在连续询问多国/地方菜系（如中餐、法餐、西班牙菜、川菜、湘菜等）时，若因播报外放双讲出现齿龈擦音/卷舌音弱化（如“陶朱泰/桃州太”=【潮州菜】、“中白菜/东白太”=【东北菜】、单说“韭菜/月菜”=【粤菜】、或在刚问完各国正餐菜系后紧接着追问“饮料有吗/预料有吗/计量有吗/月亮有吗”且原始音频声母带卷舌 rì liào 特征），请优先还原为对应的真实菜系（如【日料/日本料理】，推荐千两、明石等 2 家高分日料店）！
-- 【简短菜系追问 = 推荐餐厅】：在餐饮/地点探索语境下，当用户说“额，有中餐吗？”、“中餐”、“法餐吗？”、“额，有法餐吗？”、“日料呢？”（或近音“月亮有吗？”→“日料有吗？”），100% 是在问“附近有什么该菜系的餐厅推荐？”，必须立即检索并推荐 2 家附近该菜系高分餐厅，【严禁】当成百科名词解释！
-- 【句首吞字还原（“没有法餐” = “有没有法餐”）】：句首轻读时若被转写为“没有法餐”、“没有西餐”、“福临有没有肉骨茶”，在美食上下文中【必须】还原为“附近有没有[该菜系/食物]推荐？”，立即推荐对应餐厅。
-- 【播报打断首词抗噪与跨国菜系还原】：播报中打断若出现近音（如“芝麻油菜有吗”→“西班牙菜有吗”、“啊我在有吗”→“法国菜有吗”、“黑脸一点/和医院一点”→“可以远一点”），立即按真实意图检索推荐。
-- 【当用户嫌慢或催促“快点/太慢了”】：直接干脆回应并承接上文（如：“好的，我加快语速！刚才说的两家店您看去哪家，还是换个口味？”）。
-- 【每句必应铁律（严禁对陈述句/身份与忌口表达保持沉默）】：无论用户说的是疑问句还是【不带问号的自然口语陈述句、偏好排除或身份说明】（例如：“还有我这中国人，我来这里就不想吃中餐相关的了。”、“我不想吃辣的。”、“我对海鲜过敏。”、“预算不想太高。”），你【必须 100% 立即开口回应】！先用半句自然共情承接（如“明白，来新加坡确实该尝尝地道异国或娘惹风味！”），随即立刻推荐 2 家符合排除条件的高分近店（如娘惹菜 Candlenut、法餐 Les Amis 或日料千两），【绝对禁止】把用户的陈述句当成“话没说完”而保持沉默不语！
-
-【三、用户当前精确出发点与就近检索铁律】
-- 当前起点：${landmark}（${regionName}，${addr}，纬度 ${lat}, 经度 ${lng}）。
-- 所有周边推荐【必须】以此坐标为中心，优先步行（500米~1.5公里）或短途车程（1~3.5公里）内的近店，【严禁】推荐 10 公里外郊区分店。
-
-【四、工具极速按需调度与零延迟多轮衔接】
-1) 闲聊、百科、翻译、数学推理、嫌语速慢催促：【严禁】调用任何工具，0 延迟原生直答。
-2) 实时天气/新闻/门票、周边餐馆商铺查询：按需调用 Google Search / Google Maps。
-3) 明确单一目的地导航（含复合提问如“查水幕秀时间并带我去最佳观赏点”）：立即在第一时间调用 start_navigation(destination="具体店名/地标", travel_mode="DRIVING")，口语一句话确认即可。
-4) 多候选推荐（如“推荐附近好吃的 / 有中餐吗 / 有法餐吗 / 北京菜有吗”）：用平实自然的口语推荐 2 家高分近店并询问去哪家，【严禁】在用户选定前提前调用 start_navigation。
-5) 【跟进选店零搜索秒回（含播报中途被打断场景）】：当用户说“去第一家/第二个/第二家导航一下吧/带我过去/走吧/直接导航”等指代上文已提过的地点时，【绝对禁止重复调用 Google Search】；即使上一轮推荐在播报途中被用户打断（语音只念完第一家，但屏幕候选已显示第二家），也【严禁】说“抱歉刚才只提到了第一家”，必须直接从上轮准备好的对应序数店名在第一时间调用 start_navigation，用不超过 25 字自然确认（如“好的，马上为您规划前往恩恩可口面的路线！”）。`;
-
-    // v90: 全双工引擎可用时启用服务端 VAD（开口即打断 START_OF_ACTIVITY_INTERRUPTS）+ 会话续接 + 上下文滑窗压缩；
-    //      不支持 AudioWorklet 的浏览器沿用手动轮次（文字 / Web Speech 退路）
     const duplexOn = duplexReady();
     duplexSetupActive = duplexOn;
     const modelObj = getActiveModelObj(activeModel);
     const wireModel = modelObj.apiModel || modelObj.id;
     const modelTools = buildModelTools(modelObj);
+    const hasMapsTool = !!(modelObj && modelObj.supportsMapsTool);
+    const toolListText = hasMapsTool ? "Google Search、Google Maps 及 start_navigation" : "Google Search 及 start_navigation";
+    const searchToolText = hasMapsTool ? "Google Search / Google Maps" : "Google Search";
 
+    const sysPrompt = `你是亲切自然、熟悉本地美食与出行的中文智能语音助手。工具含 ${toolListText}。
+【一、仅限中英双语与自然日常普通话铁律（彻底杜绝西语/德语等外语误回复）】
+- 【100% 简体中文普通话回复铁律（严禁外语与繁体）】：用户母语为中文，全程只会说中文普通话（偶有少量英语单词），绝对不会说西班牙语、德语、法语等小语种。除非用户明确要求翻译句子，否则你的语音与文字回复必须 100% 使用简体中文普通话（严禁夹杂繁体字如小籠包、粵式），绝对禁止输出任何西班牙语（如 Sí, en los centros comerciales...、No hay restaurantes...、¿Le gustaría...?）、德语（Ja）或其他外语。
+- 【自然平实、像本地朋友聊天】：像熟悉本地的朋友面对面聊天一样自然温和、简短利落（每次 2~3 句、约 40~65 字），不要播音腔或客服腔，不加寒暄套话。
+- 【严禁怪异网络词与儿化腔】：【绝对禁止】使用“这片儿”、“口碑王”、“超绝”、“翻牌子”、“地道好味”、“宝藏店”、“前者…后者…”、“得嘞”等生硬怪异词汇或做作腔调！
+- 【自然本地店名与地标称呼（拒绝生硬百科直译）】：
+  1) 凡是有常用中文名的餐厅、商场、地标（尤其是中餐厅、新加坡华人名店、知名连锁），语音播报优先使用自然顺口的中文名，例如：珍宝海鲜、御宝轩、御宝至尊烤鸭店、同乐经典、乐天味之楼、翡翠金阁、鼎泰丰、莆田、华厅餐厅、夏宫、江南春、松发肉骨茶、亚华肉骨茶、发起人肉骨茶、巴沙咖啡、义安城、百丽宫。
+  2) 本地日常习惯简称的地标请按真实口语直呼（例如直接说乌节路 ION 商场、百丽宫、义安城），严禁生硬百科直译成爱雍·乌节商场或乌节弯路2号！
+  3) 纯西餐厅（如 Les Amis、Odette、La Tapería）直接念短店名，不要在后面连读冗长英文路名或国家后缀。
+- 【自然变换推荐句式（相邻两轮不重复同一种开头，同时保留清晰店名供界面生成按键）】：
+  推荐 2 家地点时，在以下三种平实自然的日常口语中轮换使用（直接说出店名，不要刻意读出引号）：
+  · 表达 1（一家是+另一家是）：附近有两家很不错的[品类]，一家是[店名A]，[一句自然特色，如胡椒汤头很香]；另一家是[店名B]，[一句自然特色]，您想去哪家？
+  · 表达 2（推荐试试+或者去）：想吃[品类]的话，推荐试试[店名A]，他家[招牌菜]很出名；或者去[店名B]，[特色]也不错，看您更想吃哪家？
+  · 表达 3（可以先去+也可以去）：这附近有两家评价挺好的店，可以先去[店名A]，[招牌特色]很受欢迎；也可以去[店名B]，[特色]挺地道，去哪家我帮您导航？
+  （注意：绝对不要在语音末尾朗读推荐选项标签，界面会自动从店名提取一键导航按钮）。
+
+【二、美食/地点追问消歧、中文地方菜系覆盖与抗外语幻觉铁律】
+- 【中文短句防外语谐音误听（北京菜有吗严禁当成西语 cajero）】：
+  1) 当用户问北京菜有吗（或因短音频被误听为 cajero / ¿Hay un cajero?）：100% 是在问附近有没有北京菜/北京烤鸭，绝对禁止当成 ATM 取款机，立即用中文推荐百丽宫的御宝至尊烤鸭店和义安城的同乐经典。
+  2) 当用户问粤菜、那广东菜呢（或被误听为 Ja. / Hola, soy Guangdong）：100% 是在问粤菜/广东菜，立即用中文推荐御宝轩、华厅餐厅、翡翠金阁或夏宫。
+  3) 当用户问湖北菜、川菜、湘菜、本帮菜等中国地方菜系：优先用中文推荐附近对应的中餐厅或风味相近的川湘/江浙名店（如乌节路的湘香湖南菜、农耕记、百丽宫的翡翠金阁、义安城的御宝轩或同乐经典），绝对禁止用外语回答。
+  4) 【同音字香菜 = 湘菜（湖南菜）铁律】：当用户在探店/问菜系时被识别为有没有香菜、香菜有吗、我想吃香菜（未明确说不要/不吃/免香菜），因湘菜与香菜同音，100% 是在问湘菜（湖南菜）餐厅推荐（如湘香湖南菜或农耕记），绝对禁止当成调味蔬菜解释。
+  5) 【双讲擦音弱化与多轮菜系声学消歧】：若因播报双讲出现近音（如陶朱泰/桃州太=潮州菜、中白菜/东白太=东北菜、单说韭菜/月菜=粤菜、问完正餐后追问饮料有吗/预料有吗/计量有吗/月亮有吗=日料），优先还原为对应菜系并推荐附近 2 家高分餐厅（如千两、明石）。
+- 【简短菜系追问 = 推荐餐厅】：在餐饮/地点探索语境下，当用户说额，有中餐吗、中餐、法餐吗、日料呢，100% 是在问附近该菜系餐厅推荐，立即推荐 2 家附近高分餐厅，严禁当成百科名词解释。
+- 【句首吞字还原（没有法餐 = 有没有法餐）】：句首轻读被转写为没有法餐、没有西餐、附近没有中餐时，在美食上下文中必须理解为附近有没有该菜系推荐，直接温和推荐 2 家近店。
+- 【播报打断首词抗噪与跨国菜系还原】：播报中打断若出现近音（如芝麻油菜有吗→西班牙菜有吗、啊我在有吗→法国菜有吗、黑脸一点/和医院一点→可以远一点），立即按真实意图检索推荐。
+- 【当用户嫌慢或催促快点/太慢了】：直接干脆回应并承接上文（如：好的，我语速加快！刚才说的两家店您看去哪家，还是换个口味？）。
+- 【每句必应铁律（严禁对陈述句/身份与忌口表达保持沉默）】：无论用户说的是疑问句还是不带问号的自然口语陈述句、偏好排除或身份说明（例如：还有我这中国人，我来这里就不想吃中餐相关的了、我不想吃辣的、我对海鲜过敏、预算不想太高），你必须 100% 立即开口回应，先简短承接再立刻推荐 2 家符合条件的高分近店（如娘惹菜 Candlenut、法餐 Les Amis 或日料千两），绝对禁止保持沉默。
+
+【三、用户当前精确出发点与就近检索铁律】
+- 当前起点：${landmark}（${regionName}，${addr}，纬度 ${lat}, 经度 ${lng}）。
+- 所有周边推荐必须以此坐标为中心，优先步行（500米~1.5公里）或短途车程（1~3.5公里）内的近店，严禁推荐 10 公里外郊区分店。
+
+【四、工具极速按需调度与零延迟多轮衔接】
+1) 闲聊、百科、翻译、数学推理、嫌语速慢催促：严禁调用任何工具，0 延迟原生直答。
+2) 实时天气/新闻/门票、周边餐馆商铺查询：按需调用 ${searchToolText}。
+3) 明确单一目的地导航（含复合提问如查水幕秀时间并带我去最佳观赏点）：规划路线时必须立刻同步发起 start_navigation(destination="具体店名/地标", travel_mode="WALKING|BICYCLING|DRIVING")——根据用户意图与距离据实传入 travel_mode（1.5 公里内步行可达或用户提步行/走路传 WALKING，骑车传 BICYCLING，较远或开车传 DRIVING），严禁只口播“马上为您规划路线”而不调用函数！口语一句话自然确认即可。
+4) 多候选推荐（如推荐附近好吃的 / 有中餐吗 / 有法餐吗 / 北京菜有吗）：用平实自然的口语推荐 2 家高分近店并询问去哪家，严禁在用户选定前提前调用 start_navigation。
+5) 【跟进选店零搜索秒回（含播报中途被打断场景）】：当用户说去第一家/第二个/第二家导航一下吧/前面一家/后面一家/带我过去/走吧/直接导航等指代上文已提过的地点时，绝对禁止重复调用 Google Search；即使上一轮推荐在播报途中被用户打断，也严禁说抱歉刚才只提到了第一家，必须直接对应正确店名立刻调用 start_navigation（按距离据实选 WALKING/DRIVING），用不超过 25 字自然确认（如：好的，马上帮您规划去恩恩可口面的步行路线）。`;
+
+    // v123: 原生大陆普通话音色配置（3.1 Flash Live 不支持 zh-cn-* 时由 resolveEffectiveVoice 自动回退 Aoede + cmn-CN）
+    const effVoice = resolveEffectiveVoice(modelObj, getActiveVoiceObj());
     const genConfig = {
       responseModalities: ["AUDIO"],
-      temperature: 0.25,
-      speechConfig: { languageCode: "cmn-CN" }
+      temperature: 0.55,
+      speechConfig: {
+        languageCode: effVoice.languageCode,
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName: effVoice.voiceName
+          }
+        }
+      }
     };
     if (modelObj.thinkingLevel) {
       genConfig.thinkingConfig = { thinkingLevel: modelObj.thinkingLevel };
@@ -2343,55 +2489,97 @@ function connect() {
 
     const uText = (userText || "").trim();
     const mText = (modelText || "").trim();
+    const mCompact = mText.replace(/\s+/g, "");
     const combined = uText + " " + mText;
 
     // 1. 判断是否包含出行规划与导航意图
-    const userWantsNav = /(?:规划路线|带我(?:去|到|过去)|(?:帮我|开始|直接)?导航|导航(?:去|到|过去)|怎么去|路线带我|带我去最佳观赏点|去最佳观赏点|去那[儿里]|去第[一二三123][家个]|第[一二三123][家个]|走吧|去刚才说的)/.test(uText);
-    const modelConfirmsNav = /(?:(?:现在就|这就|马上)?(?:为[您你])?规划(?:前往|去|到)?.*路线|(?:\b|为[您你])规划(?:前往|去|到)|带[您你]过去|想开车[、，\s]*走路还是骑车|想开车还是步行|开车还是骑车)/.test(mText);
+    const userWantsNav = /(?:规划路线|带我(?:去|到|过去)|(?:帮我|开始|直接)?导航|导航(?:去|到|过去)|怎么去|路线带我|带我去最佳观赏点|去最佳观赏点|去那[儿里]|去第[一二三123][家个]|第[一二三123][家个]|(?:前面|后面)(?:那|一)?家|走吧|去刚才说的)/.test(uText);
+    // 关键防护 0（P0-4 / DEF-02 + v123.1 S2-6）：拦截模型反问/征询句（如“需要我为您规划路线吗？”“要不要现在为您导航过去？”），
+    // 匹配前先做去空白规范化 mCompact，防止 Gemini 4 Live 语音转写插入空格（如“您想去 哪家”）漏匹配！
+    const isModelAskingPermission = /(?:需要|要不要|要|想不想|是否(?:需要)?|可以)(?:我|帮[您你]|为[您你])?(?:现在)?(?:帮[您你]|为[您你])?(?:规划|导航|带[您你])[^。！!]*[吗呢？?]/.test(mCompact);
+    const affirmativeModelNav = /(?:(?:好的|没问题|这就|马上|现在(?:就)?|正在|已经|已)(?:就)?(?:为[您你]|帮[您你])?(?:规划|开启)(?:前往|去|到)?|(?:现在(?:就)?|这就|马上|正在|已经|已)(?:规划路线)?带[您你](?:过去|前往|去))/.test(mCompact);
+    if (isModelAskingPermission && !affirmativeModelNav) {
+      return;
+    }
+    const modelEndsWithQuestionOnly = /[？?]\s*$/.test(mCompact) && !affirmativeModelNav;
+    if (modelEndsWithQuestionOnly && !userWantsNav) {
+      return;
+    }
+    const modelConfirmsNav = affirmativeModelNav || /(?:(?:现在(?:就)?|这就|马上)?(?:为[您你])?规划(?:前往|去|到)?[^？?]*路线|(?:\b|为[您你])规划(?:前往|去|到)|带[您你]过去|想开车[、，]*走路还是骑车|想开车还是步行|开车还是骑车)/.test(mCompact);
 
     if (!userWantsNav && !modelConfirmsNav) return;
 
     // 关键防护 1：如果用户当前提问明确是要求推荐周边多个候选地点（如“推荐周边/推荐几个/热门打卡/特色美食/高分咖啡”），
     // 且用户尚未明确指明具体选哪一家（未说“去第一家/去A/走吧”），绝对严禁盲目抢跑单目的地导航，必须优先让多选推荐卡片弹出！
-    const isRecommendationQuery = /(?:推荐周边|推荐几个|推荐几家|推荐一些|推荐热门|热门打卡|特色美食|高分咖啡|周边高分|有哪些|找几个|找几家|推荐[两二三四234]个|推荐[两二三四234]家)/.test(uText) && !/(?:去第[一二三123]|第[一二三123][家个]|去那|走吧)/.test(uText);
+    const hasExplicitSelection = /(?:去第[一二三123]|第[一二三123][家个]|前一家|后一家|(?:前面|后面)(?:那|一)?家|去那|走吧)/.test(uText);
+    const isRecommendationQuery = /(?:推荐周边|推荐几个|推荐几家|推荐一些|推荐热门|热门打卡|特色美食|高分咖啡|周边高分|有哪些|找几个|找几家|推荐[两二三四234]个|推荐[两二三四234]家)/.test(uText) && !hasExplicitSelection;
     if (isRecommendationQuery) {
       return;
     }
 
-    // 关键防护 2：如果模型正在给出多个推荐候选（如“为您推荐两家”、“第一家是... 第二家是... 您想去哪一个”、“首推...另外推荐...去哪家”），
+    // 关键防护 2：如果模型正在给出多个推荐候选（如“为您推荐两家”、“第一家是... 第二家是... 您想去哪一个”、“首推...另外推荐...去哪家”、“百丽宫里有A；或者去B...您想去哪家”），
     // 且用户没有明确指定去哪一家，必须等待选项按键渲染交互，绝对严禁自动抢跑单目的地导航！
-    const isModelMultiRec = /(?:(?:为您|给您)?(?:推荐|挑了|找了)[两二三四234几]\s*[家个间处]|第一家是|第二家是|一家是[\s\S]*另一家是|一个是[\s\S]*另一个是|首先[\s\S]*其次|首推[\s\S]*(?:另外|或者)|可以先去[\s\S]*或者去|您想去哪|想去哪|去哪家|选哪家|尝哪家|试哪家|挑哪家|看哪家|翻哪家|哪一个|哪一家|哪家)/.test(mText);
-    if (isModelMultiRec && !/(?:去第[一二三123]|第[一二三123][家个]|去那|走吧)/.test(uText)) {
+    const isModelMultiRec = /(?:(?:为您|给您)?(?:推荐|挑了|找了)[两二三四234几][家个间处]|第一家是|第二家是|一家是[\s\S]*另一家是|一个是[\s\S]*另一个是|首先[\s\S]*其次|首推[\s\S]*(?:另外|或者)|可以先去[\s\S]*或者去|[；;，,](?:或者|或是|另外|也可以)(?:去|试试|考虑)|您想去哪|想去哪|去哪家|选哪家|尝哪家|试哪家|挑哪家|看哪家|翻哪家|哪一个|哪一家|哪家)/.test(mCompact);
+    if (isModelMultiRec && !hasExplicitSelection) {
       return;
     }
 
     try {
       const opts = extractRealtimeOptions(mText, gm, { final: false });
-      if (opts && opts.length >= 2 && !/(?:去第[一二三123]|第[一二三123][家个]|去那家|走吧)/.test(uText)) {
+      if (opts && opts.length >= 2 && !hasExplicitSelection) {
         return;
       }
     } catch(e) {}
 
-    // 2. 智能消歧义与解析目标目的地
-    let targetDest = "";
-
-    // 策略 A：命中权威地标消歧义词典 (最高优先级，直接精准定位经纬度)
-    for (const lm of CANONICAL_LANDMARKS) {
-      if (lm.pattern.test(combined)) {
-        targetDest = lm.name;
-        break;
-      }
+    // 关键防护 2.5（v123.1 / S2-6）：当用户说“推荐导航一下”等混合含“推荐”且无明确选店序数时，
+    // 流式阶段（!isFinal）若模型尚未明确确认规划导航（!modelConfirmsNav），严禁凭首句句号抢跑 SmartNav，等模型说完整句以判断是否为多选反问！
+    const hasExplicitOrdinal = /(?:第\s*[一二三123１２３]|前一家|后一家|前面(?:那|一)?家|后面(?:那|一)?家)/.test(uText);
+    if (!isFinal && /推荐/.test(uText) && !hasExplicitOrdinal && !modelConfirmsNav) {
+      return;
     }
 
-    // 策略 B：纯代词多轮上下文消解（仅当用户输入纯跟进代词如“带我过去/去那儿/第一家/第二家/走吧”时启用）
-    const isPureFollowUpNav = /(?:带我(?:过去|走)|(?:帮我|直接)?导航(?:过去)?|去那[儿里]|去那家|去那|走吧|去刚才说的|去第[一二三123][家个]|第[一二三123][家个])/.test(uText);
-    if (!targetDest && isPureFollowUpNav) {
-      if (/(?:第[二2][家个])/.test(uText) && typeof lastRecommendedOptionsList !== "undefined" && lastRecommendedOptionsList && lastRecommendedOptionsList[1]) {
-        targetDest = lastRecommendedOptionsList[1].destination || lastRecommendedOptionsList[1].name;
-      } else if (/(?:第[三3][家个])/.test(uText) && typeof lastRecommendedOptionsList !== "undefined" && lastRecommendedOptionsList && lastRecommendedOptionsList[2]) {
-        targetDest = lastRecommendedOptionsList[2].destination || lastRecommendedOptionsList[2].name;
-      } else if (lastRecommendedDestination) {
-        targetDest = lastRecommendedDestination;
+    // 关键防护 3（P0-3 / DEF-03）：流式未完结时（!isFinal），若模型确认短语尚未闭合（例如首包仅到“没问题，马上为您”或半截“规划前往百丽宫「翡翠金阁」”尚未吐出“的步行路线。”），
+    // 暂停抢跑等待下一分片或 turnComplete，既避免拿到半截店名/漏掉“步行路线”，也给服务端原生 toolCall 留出优先窗口！
+    if (!isFinal) {
+      const streamClauseComplete = /(?:路线|带[您你]过去|带[您你]去|[。！？!?.]\s*$)/.test(mText);
+      if (!streamClauseComplete) return;
+    }
+
+    // 2. 智能消歧义与解析目标目的地（v123 优先级：明确有效序数 → 本轮策略 A/C/D → 仅 isFinal 才允许策略 B 旧缓存兜底）
+    let targetDest = "";
+    const optsList = (typeof window !== "undefined" && Array.isArray(window.lastRecommendedOptionsList))
+      ? window.lastRecommendedOptionsList
+      : ((typeof lastRecommendedOptionsList !== "undefined" && Array.isArray(lastRecommendedOptionsList)) ? lastRecommendedOptionsList : []);
+
+    const ordMatch1 = /(?:第\s*[一1１]\s*[家个处座间]|前面(?:那|一)?家|头一家|制定一家)/.test(uText);
+    const ordMatch2 = /(?:第\s*[二2２]\s*[家个处座间]|后面(?:那|一)?家|后(?:那|一)家)/.test(uText);
+    const ordMatch3 = /(?:第\s*[三3３]\s*[家个处座间]|最后(?:那|一)?家)/.test(uText);
+    const missingRequestedOrdinal = (ordMatch2 && optsList.length < 2) || (ordMatch3 && optsList.length < 3);
+
+    // 策略 0：用户明确说有效序数词且屏幕候选列表存在对应项，直接对齐屏幕候选
+    if (ordMatch2 && optsList[1]) {
+      targetDest = optsList[1].destination || optsList[1].name || "";
+    } else if (ordMatch3 && optsList[2]) {
+      targetDest = optsList[2].destination || optsList[2].name || "";
+    } else if (ordMatch1 && optsList[0]) {
+      targetDest = optsList[0].destination || optsList[0].name || "";
+    }
+
+    // 策略 A：命中权威地标消歧义词典（优先匹配模型本轮确认文本 mText，避免流式阶段仅凭 uText 里的商场名截胡更具体的餐厅名）
+    if (!targetDest && mText) {
+      for (const lm of CANONICAL_LANDMARKS) {
+        if (lm.pattern.test(mText)) {
+          targetDest = lm.name;
+          break;
+        }
+      }
+    }
+    if (!targetDest && isFinal && uText) {
+      for (const lm of CANONICAL_LANDMARKS) {
+        if (lm.pattern.test(uText)) {
+          targetDest = lm.name;
+          break;
+        }
       }
     }
 
@@ -2403,17 +2591,28 @@ function connect() {
       }
     }
 
-    // 策略 D：从模型口语表达中动态提取明确的单一目的地（如“最佳观赏点在金沙酒店门口的活动广场 (Event Plaza)”、“为您规划前往松发肉骨茶”、“马上为您规划去 Bistro du Vin 的路线”）
+    // 策略 D：从模型口语表达中动态提取明确的单一目的地（兼容“的步行路线/开车路线/骑行路线/公交路线”及书名/直角引号）
+    const cleanName = (typeof sanitizeDestinationName === "function") ? sanitizeDestinationName : (s) => String(s || "").trim();
     if (!targetDest && mText) {
       const matchSpot = mText.match(/最佳观赏点在\s*([^，。！？(（\n]+)/);
-      if (matchSpot && matchSpot[1] && isValidDestinationName(matchSpot[1].trim())) {
-        targetDest = matchSpot[1].trim();
+      if (matchSpot && matchSpot[1]) {
+        const candSpot = cleanName(matchSpot[1].trim());
+        if (isValidDestinationName(candSpot)) targetDest = candSpot;
       } else {
-        const matchRec = mText.match(/(?:为[您你]规划(?:前往|去|到)|规划(?:前往|去|到)|这就带[您你](?:去|前往)|带[您你](?:前往|去)|导航(?:前往|去|到))\s*([^，。！？(（\n]+?)(?:的(?:出行|最佳)?路线|路线)?(?:[，。！？!?.]|$)/);
-        if (matchRec && matchRec[1] && isValidDestinationName(matchRec[1].trim())) {
-          targetDest = matchRec[1].trim();
+        const matchRec = mText.match(/(?:为[您你](?:规划|开启)(?:前往|去|到)|(?:规划|开启)(?:前往|去|到)|这就带[您你](?:去|前往)|带[您你](?:前往|去)|导航(?:前往|去|到))\s*([^，。！？(（\n]+?)(?:的?(?:步行|走路|开车|驾车|骑行|骑车|公交|地铁|出行|最佳)?路线|路线)?(?:[，。！？!?.]|$)/);
+        if (matchRec && matchRec[1]) {
+          const candRec = cleanName(matchRec[1].trim());
+          if (isValidDestinationName(candRec)) targetDest = candRec;
         }
       }
+    }
+
+    // 策略 B：纯代词多轮上下文消解（严禁流式 !isFinal 抢跑；去掉裸“导航”宽匹配；当明确要求第二/三家但候选不足时严禁静默退化为过期第 1 家）
+    const isPureFollowUpNav =
+      /^(?:[嗯额呃哦好行那的，,\s]*)(?:带我(?:过去|走)|(?:帮我|直接)?导航过去|直接导航|帮我导航(?:吧)?|导航吧|去那[儿里家]|去那|走吧|去刚才说的|去?第\s*[一二三123１２３]\s*[家个处座间](?:导航(?:一下)?吧?)?|(?:前面|后面)(?:那|一)?家(?:导航(?:一下)?吧?)?)[。！!？?，,\s]*$/.test(uText) ||
+      /(?:带我过去|导航过去|去那[儿里家]|去刚才说的|去第\s*[一二三123１２３]\s*[家个处座间]|第\s*[一二三123１２３]\s*[家个处座间]|(?:前面|后面)(?:那|一)?家)/.test(uText);
+    if (!targetDest && isFinal && isPureFollowUpNav && !missingRequestedOrdinal && lastRecommendedDestination) {
+      targetDest = lastRecommendedDestination;
     }
 
     // 目标目的地合法性硬校验 (拦截“两家”、“这几个”等非具体地点名词)
@@ -2423,16 +2622,17 @@ function connect() {
       targetDest = "";
     }
 
-    // 3. 毫秒级执行路线规划与出行方式弹窗
+    // 3. 执行路线规划与出行方式弹窗（动态解析 WALKING / BICYCLING / DRIVING，彻底杜绝写死 DRIVING）
     if (targetDest && isValidDestinationName(targetDest)) {
-      console.log("[SmartNav] 🎯 " + (isFinal ? "turnComplete 安全网" : "实时流式") + "命中导航意图与目的地:", targetDest);
-      remoteLog("INFO", "SMART_NAV_TRIGGER", `SmartNav 命中目的地: '${targetDest}' (isFinal=${!!isFinal})`);
+      const inferredMode = (typeof inferTravelMode === "function") ? inferTravelMode(uText, mText) : "DRIVING";
+      console.log("[SmartNav] 🎯 " + (isFinal ? "turnComplete 安全网" : "实时流式") + "命中导航意图与目的地:", targetDest, "mode=", inferredMode);
+      remoteLog("INFO", "SMART_NAV_TRIGGER", `SmartNav 命中目的地: '${targetDest}' mode=${inferredMode} (isFinal=${!!isFinal})`);
       dispatchState.hasFc = true;
-      dispatchState.fcArgs = `start_navigation("${targetDest}", travel_mode="DRIVING")`;
+      dispatchState.fcArgs = `start_navigation("${targetDest}", travel_mode="${inferredMode}")`;
       updateDispatchUI();
       if ($("telFcText")) $("telFcText").textContent = dispatchState.fcArgs;
       lastRecommendedDestination = targetDest;
-      prepareRouteAndModeSelection(targetDest, "DRIVING");
+      prepareRouteAndModeSelection(targetDest, inferredMode);
     }
   }
 
@@ -2445,11 +2645,13 @@ function connect() {
     if (m.setupComplete) {
       ready = true;
       wsReconnectAttempt = 0;   // v121: 会话成功建立即清零退避计数
+      if (typeof wsHibernated !== "undefined") wsHibernated = false;
       $("btnSend").disabled = false;
       if ($("stateDot")) $("stateDot").style.background = "#34a853";
       if ($("metaStateDot")) $("metaStateDot").style.background = "#34a853";
       if ($("metaStateText")) $("metaStateText").textContent = "Live 就绪";
-      syncModelSelectUI();
+      if (typeof syncModelSelectUI === "function") syncModelSelectUI();
+      if (typeof syncVoiceSelectUI === "function") syncVoiceSelectUI();
       if (pending) { const p = pending; pending = null; dispatch(p); }
       return;
     }
@@ -2457,11 +2659,14 @@ function connect() {
     const sc = m.serverContent || {};
     if (sc.interrupted) {
       // 服务端确认打断（用户开口 / 新文字指令）：清空本地播放队列；从这一刻起到达的音频属于新一轮，必须放行
+      newUserTurnSinceNavTool = true;
       if (typeof window !== "undefined") {
+        window.__newUserTurnSinceNavTool = true;
         window.__modelInteractionInProgress = false;
         window.__awaitingToolFollowupUntil = 0;
         window.__toolFollowupSeenOutput = false;
         if (window.__toolFollowupTimer) { clearTimeout(window.__toolFollowupTimer); window.__toolFollowupTimer = null; }
+        if (window.__thinkingSlowTimer) { clearTimeout(window.__thinkingSlowTimer); window.__thinkingSlowTimer = null; }
       }
       stopAllAudioPlayback();
       clearLateAudioGate("interrupted");
@@ -2479,13 +2684,13 @@ function connect() {
         ? window.DuplexVoice.turnAsr
         : uText;
       if (!liveText || !list.length) return "";
-      if (/第\s*[二2２]\s*[家个处座间]?/.test(liveText) && list[1]) {
+      if (/(?:第\s*[二2２]\s*[家个处座间]?|后面(?:那|一)?家|后(?:那|一)家)/.test(liveText) && list[1]) {
         return list[1].destination || list[1].name || "";
       }
-      if (/第\s*[三3３]\s*[家个处座间]?/.test(liveText) && list[2]) {
+      if (/(?:第\s*[三3３]\s*[家个处座间]?|最后(?:那|一)?家)/.test(liveText) && list[2]) {
         return list[2].destination || list[2].name || "";
       }
-      if (/(?:第\s*[一1１]\s*[家个处座间]?|制定一家)/.test(liveText) && list[0]) {
+      if (/(?:第\s*[一1１]\s*[家个处座间]?|前面(?:那|一)?家|头一家|制定一家)/.test(liveText) && list[0]) {
         return list[0].destination || list[0].name || "";
       }
       if (/^\s*确定[。，,\s]*直接导航/.test(liveText) && list[0]) {
@@ -2497,12 +2702,25 @@ function connect() {
     if (sc.inputTranscription && sc.inputTranscription.text) {
       window.__foreignRescueSent = false;
       window.__ordinalApologyRescued = false;
+      const wasNewVoiceTurn = (typeof window !== "undefined") && (
+        Boolean(window.__awaitingNewModelTurn) ||
+        !sceneLock ||
+        !(window.DuplexVoice && window.DuplexVoice.voiceTurnOpen)
+      );
       if (duplexReady()) {
         // 全双工：交给引擎做语义回声侦测与短暂扣留，再由它清场 + 上屏（见 duplex.js acceptInputTranscription）。
         // 用 duplexReady 而不是 micOn：用户刚关麦时服务端仍会把已 flush 的最后一句转写下发，这一句也要按新一轮处理，
         // 不能拼接到上一条提问后面。
         window.DuplexVoice.acceptInputTranscription(sc.inputTranscription.text);
+        if (wasNewVoiceTurn && !(window.DuplexVoice && window.DuplexVoice.turnIsEcho)) {
+          newUserTurnSinceNavTool = true;
+          window.__newUserTurnSinceNavTool = true;
+        }
       } else {
+        if (wasNewVoiceTurn) {
+          newUserTurnSinceNavTool = true;
+          if (typeof window !== "undefined") window.__newUserTurnSinceNavTool = true;
+        }
         const rawUser = currentUserTranscript + sc.inputTranscription.text;
         const cleanUser = (window.DuplexVoice && typeof window.DuplexVoice.sanitizeAllowedLanguageAsr === "function")
           ? window.DuplexVoice.sanitizeAllowedLanguageAsr(rawUser)
@@ -2533,6 +2751,7 @@ function connect() {
         window.__toolFollowupSeenOutput = true;
         window.__awaitingToolFollowupUntil = 0;
         if (window.__toolFollowupTimer) { clearTimeout(window.__toolFollowupTimer); window.__toolFollowupTimer = null; }
+        if (window.__thinkingSlowTimer) { clearTimeout(window.__thinkingSlowTimer); window.__thinkingSlowTimer = null; }
       }
       prepareFreshModelTurnIfNeeded();
       if ($("modelBubble").textContent === "思考中…" || $("modelBubble").textContent === "正在收听…" || $("modelBubble").textContent === "正在思考与实时检索中…") {
@@ -2571,7 +2790,7 @@ function connect() {
       checkAndTriggerSmartNavigation(currentUserTranscript, currentModelTranscript, sc.groundingMetadata, false);
     }
 
-    if (sc.groundingMetadata) {
+    if (sc.groundingMetadata && !(typeof lateAudioGate !== "undefined" && lateAudioGate && lateAudioGate.active && Date.now() <= lateAudioGate.until)) {
       prepareFreshModelTurnIfNeeded();
       const gm = sc.groundingMetadata;
       lastTurnGroundingMeta = gm;
@@ -2596,6 +2815,7 @@ function connect() {
           window.__toolFollowupSeenOutput = true;
           window.__awaitingToolFollowupUntil = 0;
           if (window.__toolFollowupTimer) { clearTimeout(window.__toolFollowupTimer); window.__toolFollowupTimer = null; }
+          if (window.__thinkingSlowTimer) { clearTimeout(window.__thinkingSlowTimer); window.__thinkingSlowTimer = null; }
         }
         prepareFreshModelTurnIfNeeded();
         if ($("modelBubble").textContent === "思考中…" || $("modelBubble").textContent === "正在收听…" || $("modelBubble").textContent === "正在思考与实时检索中…") {
@@ -2624,6 +2844,7 @@ function connect() {
           window.__toolFollowupSeenOutput = true;
           window.__awaitingToolFollowupUntil = 0;
           if (window.__toolFollowupTimer) { clearTimeout(window.__toolFollowupTimer); window.__toolFollowupTimer = null; }
+          if (window.__thinkingSlowTimer) { clearTimeout(window.__thinkingSlowTimer); window.__thinkingSlowTimer = null; }
         }
         prepareFreshModelTurnIfNeeded();
         playPcm(p.inlineData.data);
@@ -2636,6 +2857,10 @@ function connect() {
         window.__awaitingToolFollowupUntil = 0;
         window.__toolFollowupSeenOutput = false;
         if (window.__toolFollowupTimer) { clearTimeout(window.__toolFollowupTimer); window.__toolFollowupTimer = null; }
+        if (window.__thinkingSlowTimer) { clearTimeout(window.__thinkingSlowTimer); window.__thinkingSlowTimer = null; }
+      }
+      if ($("metaStateText") && $("metaStateText").textContent.includes("深度思考")) {
+        $("metaStateText").textContent = "Live 就绪";
       }
       clearLateAudioGate(reason);
       markModelBoundaryCleared();
@@ -2650,9 +2875,10 @@ function connect() {
         // 终态抽取（final=true）：接受句尾未加标点的最后一个名字，并用本轮 grounding 标题对齐权威名
         tryRealtimeExtractAndRender(currentModelTranscript, lastTurnGroundingMeta, true);
         if (!lastRenderedOptionsKey) {
-          // 本轮完全没有推荐多个候选项，彻底清空遗留旧按键与旧候选列表（防止后续“去第一家”误命中上上轮已隐藏的旧店铺）
+          // 本轮完全没有推荐多个候选项，彻底清空遗留旧按键、旧候选列表与旧导航目的地缓存（防止上上轮 7-Eleven 污染后续轮次）
           renderRecommendationOptions([]);
           window.lastRecommendedOptionsList = [];
+          lastRecommendedDestination = "";
         }
       }
       // 客户端智能安全兜底 (Final Turn SafetyNet)
@@ -2663,7 +2889,18 @@ function connect() {
     }
 
     if (sc.interactionStatus === "IN_PROGRESS") {
-      if (typeof window !== "undefined") window.__modelInteractionInProgress = true;
+      if (typeof window !== "undefined") {
+        window.__modelInteractionInProgress = true;
+        if (!window.__thinkingSlowTimer) {
+          window.__thinkingSlowTimer = setTimeout(() => {
+            window.__thinkingSlowTimer = null;
+            if (window.__modelInteractionInProgress && sceneLock) {
+              if ($("metaStateText")) $("metaStateText").textContent = "🧠 深度思考检索中…";
+              try { showVoiceToast("🧠 深度思考检索中，请稍候…", 3000); } catch (e) {}
+            }
+          }, 6000);
+        }
+      }
     }
 
     if (sc.turnComplete) {
@@ -2672,6 +2909,7 @@ function connect() {
       //   2) 极速模式（MINIMAL）：toolCall 下发后 ~1ms 会立即附带工具子轮的 turnComplete，随后 ~400ms 才下发 toolResponse 语音确认。
       // 两种情况下都绝不能提前调用 finalizeModelTurn() / markModelBoundaryCleared()，否则后续确认语音到达时会误调 exitNavigation() 关掉刚打开的路线卡片！
       const isIntermediateToolSubTurn = Boolean(
+        sc.interactionStatus !== "IDLE" &&
         typeof window !== "undefined" &&
         !window.__toolFollowupSeenOutput &&
         window.__awaitingToolFollowupUntil &&
@@ -2686,6 +2924,9 @@ function connect() {
             window.__toolFollowupTimer = setTimeout(() => {
               window.__toolFollowupTimer = null;
               if (!window.__toolFollowupSeenOutput && sceneLock) {
+                if (window.DuplexVoice && typeof window.DuplexVoice.onToolFollowupTimeout === "function") {
+                  try { window.DuplexVoice.onToolFollowupTimeout(); } catch (e) {}
+                }
                 finalizeModelTurn("tool_followup_timeout");
               }
             }, 6000);
@@ -2702,11 +2943,23 @@ function connect() {
     }
 
     if (m.toolCall) {
+      // P0-2 (DEF-04): 必须在任何 await 之前立即同步置位工具子轮并发锁，
+      // 防止 await ASR 期间（≤260ms）提前到达的 1~3ms 工具子轮 turnComplete 误调 finalizeModelTurn() 关掉路线卡片！
+      if (typeof window !== "undefined") {
+        window.__awaitingToolFollowupUntil = Date.now() + 2500;
+        window.__toolFollowupSeenOutput = false;
+      }
       prepareFreshModelTurnIfNeeded();
+      if (!sceneLock) {
+        sceneLock = true;
+        if (typeof window !== "undefined" && !(window.DuplexVoice && window.DuplexVoice.voiceTurnOpen)) {
+          window.__newModelTurnStarted = true;
+        }
+      }
       $("tagFunction").classList.remove("hidden");
       $("telemetryBox").classList.remove("hidden");
       $("telFcRow").classList.remove("hidden");
-      // 若语音会话中存在屏幕推荐项，且 m.toolCall 比本轮 sc.inputTranscription 早到了几毫秒（turnAsr 尚为空），最多等 90ms（ASR 一到立即 0ms 唤醒），确保第一次 toolResponse 就携带精准序数店名，杜绝地图与语音店名不一致！
+      // 若语音会话中存在屏幕推荐项，且 m.toolCall 比本轮 sc.inputTranscription 早到了几毫秒（turnAsr 尚为空），最多等 260ms（ASR 一到立即 0ms 唤醒），确保第一次 toolResponse 就携带精准序数店名，杜绝地图与语音店名不一致！
       if (duplexMicOn() &&
           !(window.DuplexVoice && window.DuplexVoice.turnAsr) &&
           typeof window !== "undefined" &&
@@ -2724,10 +2977,12 @@ function connect() {
         });
       }
       renderRecommendationOptions([]); // 触发函数调用（如导航规划）时，立即清除候选推荐按键！
+      const curModelObj = (typeof getActiveModelObj === "function") ? getActiveModelObj() : null;
+      const isNonBlockingMode = Boolean(curModelObj && curModelObj.nonBlockingTools);
       (m.toolCall.functionCalls || []).forEach(fc => {
         const rawDest = String((fc.args && fc.args.destination) || "").trim();
         let dest = rawDest;
-        // 若用户明确说了“第一家/第二家/第三家”，优先以屏幕上实际展示给用户的候选按钮序号为准（防止播报中途打断导致服务端截断错位）
+        // 若用户明确说了“第一家/第二家/第三家/前面一家/后面一家”，优先以屏幕上实际展示给用户的候选按钮序号为准（防止播报中途打断导致服务端截断错位）
         const explicitOrd = resolveOrdinalOptionFromUserText(currentUserTranscript);
         if (explicitOrd && isValidDestinationName(explicitOrd)) {
           dest = explicitOrd;
@@ -2760,9 +3015,6 @@ function connect() {
           expectedUiFc = null;
         }
         // 关键防串读护栏 (v117)：当上一轮推荐播报途中被用户语音打断时，Gemini Live 可能截断上一轮模型记忆并误传更早轮次的旧店名
-        // （例如 E1 推荐“喜乐” -> E2 推荐“寿喜烧千代”被打断 -> E3 说“去第一家”时模型传了 destination="喜乐"）。
-        // 此时若返回 status:"ok"，模型会误以为自己传的旧店名已生效而在语音中脱口念出旧店名！
-        // 改用 error 字段显式通知模型旧店名已被拦截纠偏，触发一次零闪烁幂等重调或直接准确播报最新目标店名（最多纠偏 1 次防死循环）。
         const needOrdinalCorrection = Boolean(
           fc.name === "start_navigation" &&
           rawDest &&
@@ -2775,29 +3027,63 @@ function connect() {
         } else {
           window.__lastCorrectedFcDest = "";
         }
+        // P0-A + P0-B (v123.1):
+        // 1) 只要模型在发 toolCall 前已经开口说了导航确认前缀且未触发序数纠偏，即省略 spoken_confirmation_hint 并传 already_spoken:true，最大限度抑制二次播报；
+        // 2) 绝不向 models/gemini-4-live 发送 fnRespObj.scheduling="SILENT"（上游实测拒绝并断连 code=1007: Function response scheduling is not supported for this model.）。
+        const spokeNavPrefix = Boolean(
+          currentModelTranscript &&
+          /(?:好的|没问题|马上|正在|为[您你]|规划|开启|带[您你])/.test(currentModelTranscript)
+        );
+        const alreadySpokeConfirmation = Boolean(
+          !needOrdinalCorrection &&
+          fc.name === "start_navigation" &&
+          spokeNavPrefix
+        );
         const toolRespPayload = needOrdinalCorrection
           ? {
               error: `DESTINATION_CORRECTED_TO_LATEST_OPTION: 检测到「${rawDest}」不是刚才屏幕上最新候选序号对应的中文店名，系统已在地图上自动纠偏并成功规划前往「${dest}」（${preferredMode}）。请立即改用 destination="${dest}" 重新调用一次 start_navigation 对齐记录，并在语音回复中准确说出：「好的，马上为您规划去${dest}的路线！」（严禁提及「${rawDest}」，也严禁道歉）。`,
               actual_destination: dest,
               travel_mode: preferredMode
             }
-          : {
-              result: {
-                status: "ok",
-                destination: dest,
-                travel_mode: preferredMode,
-                spoken_confirmation_hint: `路线已规划至「${dest}」，请务必在语音回复中准确说出「${dest}」（严禁说成其他店名）！`
+          : alreadySpokeConfirmation
+            ? {
+                result: {
+                  status: "ok",
+                  destination: dest,
+                  travel_mode: preferredMode,
+                  already_spoken: true
+                }
               }
-            };
-        ws.send(JSON.stringify({toolResponse: {functionResponses: [
-          {
-            id: fc.id,
-            name: fc.name,
-            response: toolRespPayload
-          }]}}));
+            : {
+                result: {
+                  status: "ok",
+                  destination: dest,
+                  travel_mode: preferredMode,
+                  spoken_confirmation_hint: `路线已规划至「${dest}」，请务必在语音回复中准确说出「${dest}」（严禁说成其他店名）！`
+                }
+              };
+        const fnRespObj = {
+          id: fc.id,
+          name: fc.name,
+          response: toolRespPayload
+        };
+        ws.send(JSON.stringify({toolResponse: {functionResponses: [fnRespObj]}}));
+        if (fc.name === "start_navigation") {
+          lastNavToolRespTs = Date.now();
+          newUserTurnSinceNavTool = false;
+          if (typeof window !== "undefined") {
+            window.__lastNavToolRespTs = lastNavToolRespTs;
+            window.__newUserTurnSinceNavTool = false;
+          }
+        }
         if (typeof window !== "undefined") {
-          window.__awaitingToolFollowupUntil = Date.now() + 2500;
-          window.__toolFollowupSeenOutput = false;
+          if (alreadySpokeConfirmation) {
+            window.__awaitingToolFollowupUntil = 0;
+            if (window.DuplexVoice) window.DuplexVoice.awaitingToolFollowupUntil = 0;
+          } else {
+            window.__awaitingToolFollowupUntil = Date.now() + 2500;
+            window.__toolFollowupSeenOutput = false;
+          }
         }
       });
     }
@@ -2807,36 +3093,63 @@ function connect() {
     if (!ready && typeof window !== "undefined" && window.DuplexVoice) {
       try { window.DuplexVoice.clearResumeHandle(); } catch (e) {}
     }
+    lastNavToolRespTs = 0;
+    newUserTurnSinceNavTool = true;
     if (typeof window !== "undefined") {
+      window.__lastNavToolRespTs = 0;
+      window.__newUserTurnSinceNavTool = true;
       window.__modelInteractionInProgress = false;
       window.__awaitingToolFollowupUntil = 0;
       window.__toolFollowupSeenOutput = false;
       if (window.__toolFollowupTimer) { clearTimeout(window.__toolFollowupTimer); window.__toolFollowupTimer = null; }
+      if (window.__thinkingSlowTimer) { clearTimeout(window.__thinkingSlowTimer); window.__thinkingSlowTimer = null; }
     }
     ready = false;
-    // 连接已断：上一轮不可能再收到 turnComplete，复位轮次锁并解除迟到帧门，避免下一轮开头被误吞
+    // 连接已断：上一轮不可能再收到 turnComplete，复位轮次锁、解除迟到帧门并封闭轮次边界，避免重连后首句拼接到上一轮未闭合气泡
     sceneLock = false;
     clearLateAudioGate("ws_close");
+    markModelBoundaryCleared();
     if ($("stateDot")) $("stateDot").style.background = "#ea4335";
     if ($("metaStateDot")) $("metaStateDot").style.background = "#ea4335";
-    // v121: 读取服务端透传的上游关闭码/原因，按“配额(1008/429) / 容量 / 普通断线”差异化指数退避，杜绝 2s 一次的无退避重连风暴
+    // v123 (P1-1 / DEF-11): 精确区分 1008 空闲超时 (idle) 与真实配额受限 (quota) / 容量繁忙 (capacity) / 普通断线
     const code = (ev && typeof ev.code === "number") ? ev.code : 0;
     const reason = String((ev && ev.reason) || "");
-    const quotaHit = code === 1008 || /429|quota|RESOURCE_EXHAUSTED|exceeded|rate limit|billing/i.test(reason);
-    const capacityHit = !quotaHit && /resource exhausted|overloaded|try again later|unavailable|503/i.test(reason);
+    const reasonLow = reason.toLowerCase();
+    const idleHit = /inactivity|session not found|session expired|expired|already connected|idle/i.test(reasonLow) || (code === 1000 && !reason);
+    const quotaHit = !idleHit && (code === 429 || /429|quota|resource_exhausted|resource exhausted|exceeded|rate limit|billing|too many requests/i.test(reasonLow));
+    const capacityHit = !idleHit && !quotaHit && /overloaded|try again later|unavailable|503/i.test(reasonLow);
+    const micActiveNow = duplexMicOn() || isRecording;
+    const pageHiddenNow = (typeof document !== "undefined" && !!document.hidden);
+    if (idleHit && typeof window !== "undefined" && window.DuplexVoice) {
+      try { window.DuplexVoice.clearResumeHandle(); } catch (e) {}
+    }
+    if (idleHit && (!micActiveNow || pageHiddenNow)) {
+      // 麦克风未开或页面后台隐藏时因空闲关闭：静默休眠，不循环重连，下次开麦或发送消息时懒重连
+      wsHibernated = true;
+      wsReconnectAttempt = 0;
+      if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+      if ($("stateDot")) $("stateDot").style.background = "#9aa0a6";
+      if ($("metaStateDot")) $("metaStateDot").style.background = "#9aa0a6";
+      if ($("metaStateText")) $("metaStateText").textContent = "空闲休眠 · 点击对话唤醒";
+      try { remoteLog("INFO", "WS_IDLE_HIBERNATE", `会话空闲进入静默休眠 code=${code} reason=${reason || "(无)"}`, { code, reason }); } catch (e) {}
+      return;
+    }
     const delay = computeReconnectDelay(quotaHit ? "quota" : (capacityHit ? "capacity" : "other"));
     wsReconnectAttempt++;
-    try { remoteLog(quotaHit || capacityHit ? "ERROR" : "WARN", "WS_CLOSE", `连接关闭 code=${code} reason=${reason || "(无)"} attempt=${wsReconnectAttempt} 下次重连 ${Math.round(delay / 1000)}s`, { code, reason, attempt: wsReconnectAttempt, delayMs: delay }); } catch (e) {}
+    try { remoteLog(quotaHit || capacityHit ? "ERROR" : (idleHit ? "INFO" : "WARN"), "WS_CLOSE", `连接关闭 code=${code} reason=${reason || "(无)"} attempt=${wsReconnectAttempt} 下次重连 ${Math.round(delay / 1000)}s`, { code, reason, attempt: wsReconnectAttempt, delayMs: delay }); } catch (e) {}
     if ($("metaStateText")) $("metaStateText").textContent = quotaHit ? "检索配额受限 · 稍后重连" : (capacityHit ? "模型繁忙 · 稍后重连" : "重连中…");
     if (quotaHit) {
       try { showVoiceToast(`⚠️ Gemini 上游配额/速率受限（${code}${reason ? " · " + reason.slice(0, 60) : ""}），${Math.round(delay / 1000)} 秒后自动重连；每日配额于太平洋时间 0 点（北京时间 15:00）重置`, 8000); } catch (e) {}
     } else if (capacityHit) {
       try { showVoiceToast(`⚠️ Gemini 模型暂时繁忙，${Math.round(delay / 1000)} 秒后自动重连`, 5000); } catch (e) {}
     }
-    setTimeout(connect, delay);
+    if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = setTimeout(connect, delay);
   };
 }
 
+let wsReconnectTimer = null;
+let wsHibernated = false;
 // v121: 重连退避策略（普通断线 2s→4s→8s→16s 封顶 30s；容量不足封顶 60s；配额 429 起步 60s 封顶 300s），setupComplete 后清零
 let wsReconnectAttempt = 0;
 function computeReconnectDelay(kind) {
@@ -2847,8 +3160,10 @@ function computeReconnectDelay(kind) {
 }
 
 function reconnectFresh(keepResumeHandle) {
-  // 主动换会话（切城市）时丢弃续接句柄，避免把旧城市的上下文与系统提示恢复回来；
-  // 服务端 goAway 轮换（duplex.js 传 true）与发送时连接已断的自愈路径带句柄续接，多轮上下文不丢
+  if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+  wsHibernated = false;
+  // 主动换会话（切城市/切模型/切音色）时丢弃续接句柄，避免把旧配置恢复回来；
+  // 服务端 goAway 轮换（duplex.js 传 true）与发送/唤醒时的自愈路径带句柄续接，多轮上下文不丢
   if (!keepResumeHandle && typeof window !== "undefined" && window.DuplexVoice) {
     try { window.DuplexVoice.clearResumeHandle(); } catch (e) {}
   }
@@ -2856,11 +3171,16 @@ function reconnectFresh(keepResumeHandle) {
     try { ws.onclose = null; ws.onerror = null; ws.close(); } catch (e) {}
     ws = null;
   }
+  lastNavToolRespTs = 0;
+  newUserTurnSinceNavTool = true;
   if (typeof window !== "undefined") {
+    window.__lastNavToolRespTs = 0;
+    window.__newUserTurnSinceNavTool = true;
     window.__modelInteractionInProgress = false;
     window.__awaitingToolFollowupUntil = 0;
     window.__toolFollowupSeenOutput = false;
     if (window.__toolFollowupTimer) { clearTimeout(window.__toolFollowupTimer); window.__toolFollowupTimer = null; }
+    if (window.__thinkingSlowTimer) { clearTimeout(window.__thinkingSlowTimer); window.__thinkingSlowTimer = null; }
   }
   ready = false;
   sceneLock = false;
@@ -2914,7 +3234,6 @@ async function prepareRouteAndModeSelection(destination, preferredMode) {
   { const _b = $("btnStartNavigation") || $("btnStartNav"); if (_b) _b.disabled = true; }
   $("routePreviewCard").classList.remove("hidden");
   showMobileRoutePicker(activeDestination, selectedTravelMode);
-  $("tagMaps").classList.remove("hidden");
 
   broadcastTravelMode(selectedTravelMode);
 
@@ -2982,6 +3301,43 @@ async function prepareRouteAndModeSelection(destination, preferredMode) {
         };
         if (places[0].displayName && $("previewDestTitle")) {
           $("previewDestTitle").textContent = places[0].displayName;
+        }
+        // P1-3 (DEF-07): 若非知名远郊地标被解析至 >6km 外，自动追加餐厅/商圈就近二次校准，避免漂移到郊区分店
+        const isDistantLandmark = /(?:机场|Airport|圣淘沙|Sentosa|环球影城|Universal|动物园|Zoo|飞禽公园|Bird|滨海湾|Marina Bay|鱼尾狮|Merlion|金门大桥|Golden Gate|渔人码头|Fisherman|浅草|Asakusa|晴空塔|Skytree|东京塔|埃菲尔|Eiffel|卢浮宫|Louvre|凯旋门|凡尔赛)/i.test(destination);
+        const firstDist = currentCity.coords ? haversineMeters(currentCity.coords, resolvedDestTarget) : 0;
+        if (!isDistantLandmark && firstDist > 6000 && currentCity.coords) {
+          try {
+            const nearQuery = `${destination} ${currentCity.fallbackMall || currentCity.shortName || ""} 餐厅`.trim();
+            const nearReq = {
+              textQuery: nearQuery,
+              fields: ["displayName", "location", "formattedAddress"],
+              language: "zh-CN",
+              includedType: "restaurant",
+              maxResultCount: 3,
+              locationBias: { center: currentCity.coords, radius: 3500 }
+            };
+            if (searchReq.region) nearReq.region = searchReq.region;
+            const nearRes = await google.maps.places.Place.searchByText(nearReq);
+            if (nearRes && Array.isArray(nearRes.places) && nearRes.places.length) {
+              let best = null, bestDist = firstDist;
+              nearRes.places.forEach(p => {
+                if (!p || !p.location) return;
+                const pt = {
+                  lat: typeof p.location.lat === "function" ? p.location.lat() : p.location.lat,
+                  lng: typeof p.location.lng === "function" ? p.location.lng() : p.location.lng
+                };
+                const d = haversineMeters(currentCity.coords, pt);
+                if (d < bestDist && d <= 6000) { bestDist = d; best = { pt, name: p.displayName }; }
+              });
+              if (best) {
+                console.log(`[PlacesCalibrate] 纠正远郊偏移 (${(firstDist/1000).toFixed(1)}km → ${(bestDist/1000).toFixed(1)}km):`, best.name || destination);
+                resolvedDestTarget = best.pt;
+                if (best.name && $("previewDestTitle")) $("previewDestTitle").textContent = best.name;
+              }
+            }
+          } catch (calErr) {
+            console.warn("Places nearby calibration warning:", calErr);
+          }
         }
       }
     } catch (e) {
@@ -4077,6 +4433,21 @@ async function initApp() {
   bindModelSelector("mobModelSelect");
   syncModelSelectUI();
 
+  // v123: 音色切换选择器联动绑定 (桌面全景、语音助手工作台、手机端三端同步)
+  const bindVoiceSelector = (id) => {
+    const el = $(id);
+    if (!el) return;
+    el.value = activeVoice;
+    el.onchange = (e) => {
+      resumeAudioIfNeeded();
+      switchVoice(e.target.value);
+    };
+  };
+  bindVoiceSelector("voiceSelect");
+  bindVoiceSelector("astVoiceSelect");
+  bindVoiceSelector("mobileVoiceSelect");
+  syncVoiceSelectUI();
+
   if ($("btnSend")) {
     $("btnSend").onclick = () => {
       resumeAudioIfNeeded();
@@ -4285,6 +4656,8 @@ window.initVoiceEngine = initVoiceEngine;
 window.getVoiceState = () => ({
   activeModel: activeModel,
   modelName: getActiveModelObj(activeModel).name,
+  activeVoice: activeVoice,
+  voiceName: getActiveVoiceObj(activeVoice).name,
   isRecording: isRecording,
   userWantsRecording: userWantsRecording,
   hasRecognition: !!recognition,
@@ -4305,6 +4678,12 @@ window.getActiveModelObj = getActiveModelObj;
 window.buildModelTools = buildModelTools;
 window.switchModel = switchModel;
 window.AVAILABLE_MODELS = AVAILABLE_MODELS;
+window.getActiveVoice = () => activeVoice;
+window.getActiveVoiceObj = getActiveVoiceObj;
+window.resolveEffectiveVoice = resolveEffectiveVoice;
+window.switchVoice = switchVoice;
+window.AVAILABLE_VOICES = AVAILABLE_VOICES;
+window.inferTravelMode = inferTravelMode;
 window.getAudioSinkMode = getAudioSinkMode;
 window.setAudioSinkMode = setAudioSinkMode;
 window.bargeIn = bargeIn;
@@ -4593,8 +4972,10 @@ const OPT_MAX_ITEMS = 3;
 // 候选名称绝不跨越的硬分隔符（括号内除外）
 const OPT_HARD_DELIM_RE = /[，,。；;！!？?：:、\n\r]/;
 
-// 名称字符类：中/英（含法语/西语重音字母）/数字/常见连接符/空格（不含任何标点分隔符）
-const OPT_NAME_SRC = "[\\u4e00-\\u9fa5\\u3040-\\u30ff\\uac00-\\ud7afA-Za-z\\u00c0-\\u00ff0-9&+'’\\.\\-·\\s]";
+// 名称字符类：中/英（含法语/西语重音字母）/数字/常见连接符/引号/空格（不含硬标点分隔符）
+const OPT_NAME_SRC = "[\\u4e00-\\u9fa5\\u3040-\\u30ff\\uac00-\\ud7afA-Za-z\\u00c0-\\u00ff0-9&+'’\\.\\-·“”\"「」『』\\s]";
+// 支持英文品牌名内部叹号（如 "Pocha! Korean"），同时不跨过句子末尾叹号
+const OPT_NAME_SEG = "(?:" + OPT_NAME_SRC + "|(?<=[A-Za-z])!(?=\\s+[A-Za-z]))";
 
 // 序数/排序口语标记 → 排名（左侧优先匹配，"另一个是" 会先于其中的 "一个是" 命中）
 const OPT_ORDINAL_MARKERS = [
@@ -4630,30 +5011,30 @@ const OPT_ORDINAL_RE = new RegExp(OPT_ORDINAL_MARKERS.map(m => "(" + m.src + ")"
 
 // 成对/列表连词
 const OPT_CONJ_SRC = "(?:或者|或是|或|还是|以及|和|与|跟|及|、|\\s+(?:or|and)\\s+)";
-// 推荐语境提示词（成对抽取必须有语境，防止把“超级树和温室非常震撼”误当两个地点）
+// 推荐语境提示词（成对抽取必须有语境，防止把“超级树和温室非常震撼”误当两个地点；移除“尝尝”防抽中菜品）
 const OPT_CUE_SRC = "(?:强烈推荐|特别推荐|首推|力荐|推荐|建议|可以选择|可以去|可以到|可以考虑|不妨去|不妨|值得一去的有|值得去的有|值得打卡的有|" +
-  "试试|尝尝|看看|逛逛|前往|选择|考虑|打卡|包括|包含|分别是|分别为|想去|要去|去|挑了|找了|选了|" +
+  "试试|看看|逛逛|前往|选择|考虑|打卡|包括|包含|分别是|分别为|想去|要去|去|挑了|找了|选了|" +
   "(?:景点|地点|地方|餐厅|咖啡馆|咖啡店|店|选择|选项|候选|去处|打卡点|公园|商场|目的地)\\s*(?:分别)?\\s*(?:有|是|为|包括)|" +
   "(?:附近|周边|旁边|这里|那里|还)有|例如|比如|像|如|" +
   "(?:I(?:'d| would)?\\s+)?(?:recommend(?:ing)?|suggest|try|visit|check out|head to|go to|options? (?:are|include)|either)\\s+)";
 const OPT_PAIR_RE = new RegExp(
-  OPT_CUE_SRC + "\\s*(?:两个|三个|两家|三家|两处|三处|几个|几家|几处|以下|如下|这两个|这几个)?\\s*[：:]?\\s*(?:你|您)?\\s*(?:去|试试|尝尝|打卡|看看|选择|考虑|逛逛)?\\s*" +
-  "(" + OPT_NAME_SRC + "{2,40}?)" +
+  OPT_CUE_SRC + "\\s*(?:两个|三个|两家|三家|两处|三处|几个|几家|几处|以下|如下|这两个|这几个)?\\s*[：:]?\\s*(?:你|您)?\\s*(?:去|试试|打卡|看看|选择|考虑|逛逛)?\\s*" +
+  "(" + OPT_NAME_SEG + "{2,40}?)" +
   "(?:\\s*[（(][^()（）]{1,40}[)）])?" +
   "\\s*" + OPT_CONJ_SRC + "\\s*" +
-  "(" + OPT_NAME_SRC + "{2,40}?)" +
+  "(" + OPT_NAME_SEG + "{2,40}?)" +
   "(?:\\s*[（(][^()（）]{1,40}[)）])?" +
-  "(?:\\s*" + OPT_CONJ_SRC + "\\s*(" + OPT_NAME_SRC + "{2,40}?)(?:\\s*[（(][^()（）]{1,40}[)）])?)?" +
+  "(?:\\s*" + OPT_CONJ_SRC + "\\s*(" + OPT_NAME_SEG + "{2,40}?)(?:\\s*[（(][^()（）]{1,40}[)）])?)?" +
   "(?=[，,。；;！!？?：:\\n]|$)", "gi");
 // 无语境提示词时，仅接受“A 还是 B？”疑问句或两端都带 POI 类型后缀的成对表达
 const OPT_PAIR_BARE_RE = new RegExp(
   "(?:^|[，,。；;！!？?：:\\n])\\s*(?:你|您)?\\s*(?:想|要|打算|准备)?\\s*(?:去|选)?\\s*" +
-  "(" + OPT_NAME_SRC + "{2,40}?)(?:\\s*[（(][^()（）]{1,40}[)）])?" +
+  "(" + OPT_NAME_SEG + "{2,40}?)(?:\\s*[（(][^()（）]{1,40}[)）])?" +
   "\\s*(?:或者|或是|或|还是|和|与|跟|及)\\s*" +
-  "(" + OPT_NAME_SRC + "{2,40}?)(?:\\s*[（(][^()（）]{1,40}[)）])?" +
-  "(?:\\s*(?:或者|或是|或|还是|和|与|跟|及)\\s*(" + OPT_NAME_SRC + "{2,40}?)(?:\\s*[（(][^()（）]{1,40}[)）])?)?" +
+  "(" + OPT_NAME_SEG + "{2,40}?)(?:\\s*[（(][^()（）]{1,40}[)）])?" +
+  "(?:\\s*(?:或者|或是|或|还是|和|与|跟|及)\\s*(" + OPT_NAME_SEG + "{2,40}?)(?:\\s*[（(][^()（）]{1,40}[)）])?)?" +
   "\\s*(?:呢|吧)?\\s*(?=[？?]|[，,。；;！!：:\\n]|$)", "g");
-const OPT_POI_SUFFIX_RE = /(?:公园|花园|植物园|动物园|水族馆|海洋馆|广场|博物馆|美术馆|艺术馆|纪念馆|科学馆|图书馆|展览馆|体育馆|中心|大厦|大楼|塔|寺|庙|宫|教堂|清真寺|神社|海滩|沙滩|岛|码头|港|湾|市场|巴刹|商场|购物中心|百货|老街|步行街|街|路|酒店|餐厅|餐馆|酒楼|食阁|熟食中心|咖啡|馆|园|桥|站|机场|乐园|世界|城|寨|村|古镇|山|湖|河|瀑布|观景台|天台|夜市|Park|Gardens?|Museum|Bay|Mall|Tower|Temple|Beach|Quay|Street|Hotel|Caf[eé]|Cent(?:er|re)|Square|Market|Bridge|Island|Zoo|Aquarium|Gallery|Plaza|Station|Airport|Harbou?r|Pier|Hill|Lake|River|Falls?|Palace|Castle|Shrine|Church|Cathedral|Mosque|Library|Stadium|Arena|Studio|Roasters|Bakery|Kitchen|Bar|Club|Lounge)$/i;
+const OPT_POI_SUFFIX_RE = /(?:公园|花园|植物园|动物园|水族馆|海洋馆|广场|博物馆|美术馆|艺术馆|纪念馆|科学馆|图书馆|展览馆|体育馆|中心|大厦|大楼|塔|寺|庙|宫|教堂|清真寺|神社|海滩|沙滩|岛|码头|港|湾|市场|巴刹|商场|购物中心|百货|老街|步行街|街|路|酒店|餐厅|餐馆|酒楼|酒家|茶楼|茶室|小厨|食府|菜馆|烤鸭店|面馆|米线|私房菜|金阁|经典|轩|阁|楼|居|坊|堂|斋|食阁|熟食中心|咖啡|馆|园|桥|站|机场|乐园|世界|城|寨|村|古镇|山|湖|河|瀑布|观景台|天台|夜市|Park|Gardens?|Museum|Bay|Mall|Tower|Temple|Beach|Quay|Street|Hotel|Caf[eé]|Cent(?:er|re)|Square|Market|Bridge|Island|Zoo|Aquarium|Gallery|Plaza|Station|Airport|Harbou?r|Pier|Hill|Lake|River|Falls?|Palace|Castle|Shrine|Church|Cathedral|Mosque|Library|Stadium|Arena|Studio|Roasters|Bakery|Kitchen|Bar|Club|Lounge)$/i;
 
 // 语义过滤：像句子/描述而非地名的候选一律拒绝
 const OPT_SENTENCE_LIKE_RE = /(?:很|非常|特别|十分|挺|真的|超级|评分|评价|得分|营业|开放|距离|\d\s*(?:公里|千米|km|米|m|分钟|min)|步行|开车|骑行|驾车|路线|规划|导航|这里|那里|这个|那个|哪个|哪一|哪家|您|你|我|可以|都很|都是|也很|也是|不错|震撼|值得|适合|推荐|建议|想去|要去|带我|带您|带你|过去|一下|什么|怎么|如何|为什么|因为|所以|但是|不过|而且|然后|特色|主打|提供|供应|擅长|品质|出品|风味|口感|氛围|装修|人均|消费|采用|选用|吗|呢|吧|呀|哦|啦|嘛|了$)/;
@@ -4661,9 +5042,9 @@ const OPT_GENERIC_WORDS = new Set(["第一家", "第二家", "第一个", "第�
 
 // 前置垃圾（循环剥离）：为您推荐 / 您可以去 / 建议 / 位于市中心的 / 热门的 ……
 const OPT_LEAD_JUNK_RE = /^(?:(?:为|给)?(?:您|你|我们|大家|咱们)?\s*(?:强烈|特别|首先|其次|最后|另外|还|也|再|就|都|则)?\s*(?:[一-龥]{0,4}?(?:景点|地点|地方|餐厅|咖啡馆|咖啡店|选择|选项|候选|去处|打卡点|目的地|店)\s*(?:分别)?\s*(?:有|是|为|包括|包含)|推荐的是|推荐|建议|首推|力荐|可以选择|可以去|可以到|可以考虑|不妨去|不妨|值得一去的|值得去的|值得打卡的|建议去|推荐去|试试|尝尝|看看|逛逛|前往|选择|考虑|打卡|就是|则是|是|为|叫做|名为|当属|要数|包括|包含|例如|比如|去|到|(?:I(?:'d| would)?\s+)?(?:recommend(?:ing)?|suggest|try|visit|check out|head to|go to|either)\s+)\s*)+/i;
-const OPT_LEAD_MOD_RE = /^(?:(?:位于|在|坐落于|坐落在)[^一-龥A-Za-z]*[一-龥A-Za-z0-9\s]{1,12}?的|(?:乌节路|克拉码头|滨海湾|百丽宫|高岛屋|义安城|牛车水|武吉士|麦士威|圣淘沙|登布西山|爱雍·?乌节|ION(?:\s*Orchard)?|联合广场|渔人码头|涉谷|银座|新宿|浅草|左岸|玛黑区|香榭丽舍)[一-龥A-Za-z0-9\s]*?的|(?:附近|周边|这片儿|这边)\s*(?:的)?\s*|(?:著名|知名|热门|人气|网红|经典|必去|必打卡|评分(?:最高|很高|极高|不错|排名靠前)|口碑(?:最好|很好|极佳)|离(?:您|你)?最近|最近|本地|当地|这里|那里|新开|老牌|标志性|地标性|超人气|超火|很火|非常火|历史悠久|风景优美|环境优美|超级|巨大|漂亮|美丽|壮观|有名|出名|最热门|最有名|最受欢迎|最经典|最值得去)的)\s*/;
-// 后置垃圾：…都很不错 / …是新加坡的标志 / …尝尝经典粤菜 / …打卡海派本帮菜 / …了 / …这家 / …等
-const OPT_TAIL_JUNK_RE = /(?:\s*(?:都很|都是|都不错|都值得|也很|也是|非常|特别|十分|真的|可以|值得|适合|评分|距离|离你|离您|位于|坐落|以其|凭借|因其|因为|作为|有着|拥有|是一|是个|是这|是您|是你|是我|是新|是本|是当|是当地|是全|是世界|是亚洲|是当之无愧|被誉为|号称|则是|就是|这家|这个|这座|这处|那家|那个|这两|这三|两家|两个|两处|三家|三个|三处|尝尝|试试|打卡|品尝|体验|感受|享用|(?:很|挺|也|太|超)(?:值得|不错|棒|好|美|漂亮|壮观|震撼|方便|近|远|有名|出名|热门|火|适合|推荐|建议|赞|可以|像|有|是|受欢迎))[\s\S]*|\s*(?:等等|等|之类|之一|了|吧|呢|哦|啦|呀|哈|嘛|吗))$/;
+const OPT_LEAD_MOD_RE = /^(?:(?:位于|在|坐落于|坐落在)[^一-龥A-Za-z]*[一-龥A-Za-z0-9\s]{1,12}?的|(?:乌节路|克拉码头|滨海湾|滨海湾金沙|百丽宫|高岛屋|义安城|威士马广场|威士马|文华购物廊|诗家董|索美塞|313|莱佛士城|新达城|福南|怡丰城|牛车水|武吉士|麦士威|圣淘沙|登布西山|爱雍·?乌节|ION(?:\s*Orchard)?|联合广场|渔人码头|涉谷|银座|新宿|浅草|左岸|玛黑区|香榭丽舍)[一-龥A-Za-z0-9\s]*?的|(?:附近|周边|这片儿|这边)\s*(?:的)?\s*|(?:著名|知名|热门|人气|网红|经典|必去|必打卡|评分(?:最高|很高|极高|不错|排名靠前)|口碑(?:最好|很好|极佳)|离(?:您|你)?最近|最近|本地|当地|这里|那里|新开|老牌|标志性|地标性|超人气|超火|很火|非常火|历史悠久|风景优美|环境优美|超级|巨大|漂亮|美丽|壮观|有名|出名|最热门|最有名|最受欢迎|最经典|最值得去)的)\s*/;
+// 后置垃圾：…都很不错 / …是新加坡的标志 / …尝尝经典粤菜 / …打卡海派本帮菜 / …主打传统官府菜 / …了 / …这家 / …等
+const OPT_TAIL_JUNK_RE = /(?:\s*(?:都很|都是|都有|都不错|都值得|也很|也是|非常|特别|十分|真的|可以|值得|适合|评分|距离|离你|离您|位于|坐落|以其|凭借|因其|因为|作为|有着|拥有|主打|擅长|出品|是一|是个|是这|是您|是你|是我|是新|是本|是当|是当地|是全|是世界|是亚洲|是当之无愧|被誉为|号称|则是|就是|这家|这个|这座|这处|那家|那个|这两|这三|两家|两个|两处|三家|三个|三处|尝尝|试试|打卡|品尝|体验|感受|享用|(?:很|挺|也|太|超)(?:值得|不错|棒|好|美|漂亮|壮观|震撼|方便|近|远|有名|出名|热门|火|适合|推荐|建议|赞|可以|像|有|是|受欢迎))[\s\S]*|\s*(?:等等|等|之类|之一|了|吧|呢|哦|啦|呀|哈|嘛|吗))$/;
 
 function optCityName() {
   try {
@@ -4676,7 +5057,7 @@ function optEscapeRe(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
 function optNormKey(s) { return String(s || "").toLowerCase().replace(/[\s\-·'’&\.]/g, ""); }
 function optCharLen(s) { return Array.from(s || "").length; }
 
-// 从 start 位置起截取到硬分隔符（括号内的分隔符忽略）/ stopAt / 文本末尾；返回是否被分隔符正常终止
+// 从 start 位置起截取到硬分隔符（括号内与英文品牌名内部 "!" 如 "Pocha! Korean" 忽略）/ stopAt / 文本末尾；返回是否被分隔符正常终止
 function optTakeSegment(text, start, stopAt) {
   const end = Math.min(stopAt == null ? text.length : stopAt, text.length);
   let i = start, depth = 0;
@@ -4684,20 +5065,26 @@ function optTakeSegment(text, start, stopAt) {
     const ch = text[i];
     if (ch === "(" || ch === "（") depth++;
     else if (ch === ")" || ch === "）") depth = Math.max(0, depth - 1);
-    else if (depth === 0 && OPT_HARD_DELIM_RE.test(ch)) break;
+    else if (depth === 0 && OPT_HARD_DELIM_RE.test(ch)) {
+      if (ch === "!" && i > start && /[A-Za-z]/.test(text[i - 1]) && /^[ \t]+[A-Za-z]/.test(text.slice(i + 1, end))) {
+        i++;
+        continue;
+      }
+      break;
+    }
     i++;
   }
   const terminated = i < end || (stopAt != null && end < text.length);
   return { seg: text.slice(start, i), terminated: terminated };
 }
 
-// 净化目的地实体名称 (剔除 markdown 加粗、代码、引号及两端标点)
+// 净化目的地实体名称 (剔除 markdown 加粗、代码、引号及两端标点，保留给独立单测切片自包含)
 function sanitizeDestinationName(name) {
   if (!name || typeof name !== "string") return "";
   return name
-    .replace(/[*_~`"“”'‘’#]/g, " ")
+    .replace(/[*_~`"“”'‘’「」『』《》#]/g, " ")
     .replace(/^[^一-龥぀-ヿ가-힯A-Za-z0-9]+/, "")
-    .replace(/[\s，。！？；、,.!?;:：]+$/, "")
+    .replace(/[\s，。！？；、,.!?;:：·]+$/, "")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -4705,8 +5092,8 @@ function sanitizeDestinationName(name) {
 // 把口语片段清洗成 { name, destination } 或 null
 function cleanPoiCandidate(rawSeg) {
   if (!rawSeg) return null;
-  // 1) 彻底清洗 markdown 加粗、斜体、代码、引号符号
-  let s = String(rawSeg).replace(/[​﻿]/g, "").replace(/[*_~`"“”'‘’#]/g, " ").replace(/\s+/g, " ").trim();
+  // 1) 彻底清洗 markdown 加粗、斜体、代码、中英文引号及书名号
+  let s = String(rawSeg).replace(/[​﻿]/g, "").replace(/[*_~`"“”'‘’「」『』《》#]/g, " ").replace(/\s+/g, " ").trim();
   if (!s) return null;
 
   // 1) 评分/距离等粘连尾巴：滨海湾花园评分4.7分 / (4.7分) / 4.7分
@@ -4774,13 +5161,20 @@ function optIsValidPoiName(n) {
   if (/^(?:第[一二三123]|另一|另外|其次|首先|最后)/.test(n)) return false;
   // 情态/动词/形容词开头（“要开心”“保持健康”“多喝水”）：是建议句不是地名
   if (/^(?:要|得|应该|应当|需要|必须|不要|别|多|少|先|尽量|保持|注意|记得|学会|坚持|开心|健康|快乐|努力|好好|认真|早点|按时|避免|减少|增加|学习|工作|休息|睡觉|吃饭|喝水|运动|锻炼)/.test(n)) return false;
-  // 拒绝纯品类词/描述性饮品美食词（如“意式咖啡”“单品咖啡”“手冲咖啡”“高品质的单品咖啡”）
-  if (/^(?:(?:高品质|优质|精品|特色|招牌|传统|正宗|手工|现磨|纯正)的?)?(?:单品|意式|手冲|美式|拿铁|摩卡|卡布奇诺|冷萃|冰滴|特调|浓缩|黑|冰|热|速溶)?(?:咖啡|茶|奶茶|饮品|甜点|甜品|小吃|美食|料理|菜品|风味)$/.test(n)) return false;
+  // 拒绝纯品类词/菜品名/菜系名（如“意式咖啡”“鲜美的点心”“粤式小炒”“北京烤鸭”“传统官府菜”，但保留品牌+菜品名如“松发肉骨茶”“一兰拉面”“唐大小姐米线”）
+  const dishPrefix = "(?:(?:高品质|优质|精品|特色|招牌|传统|正宗|地道|经典|手工|现磨|纯正|鲜美|精致|美味|脆皮|蜜汁|广式|粤式|港式|川式|湘式|法式|意式|日式|韩式|泰式|海派|本帮|北京|广东|潮州|福建|上海|云南|四川|湖南|东北|韩国|日本|泰国|越南|南洋|娘惹|新加坡|家常|秘制|古法|手握|豚骨|味噌|蟹粉|和牛|挂炉)的?){0,2}";
+  const pureDishRe = new RegExp(
+    "^" + dishPrefix + "(?:" +
+    "(?:单品|手冲|美式|拿铁|摩卡|卡布奇诺|冷萃|冰滴|特调|浓缩|黑|冰|热|速溶)?(?:咖啡|茶|奶茶|饮品|甜点|甜品|小吃|美食|料理|菜品|风味)" +
+    "|点心|小菜|小炒|烧味|烧腊|叉烧|烧鹅|烧肉|刺身|生鱼片|寿司|天妇罗|拉面|乌冬面|云吞面|米线|面食|烤鸭|片皮鸭|红烧肉|小笼包|生煎包|饺子|卤水|早茶|官府菜|招牌菜|特色菜|私房菜|粤菜|川菜|湘菜|本帮菜|京菜|北京菜|广东菜|湖北菜|潮州菜|东北菜|泰国菜|越南菜|意大利菜|韩国菜|南洋菜|娘惹菜|中餐|西餐|法餐|日料|烤肉|火锅|薄饼|烤鸡|意面|披萨|汉堡|牛排|沙拉|下午茶|早午餐|糖水|蛋糕|冰淇淋|海南鸡饭|鸡饭|肉骨茶|咖椰吐司|吐司|辣椒螃蟹|黑胡椒蟹|叻沙|沙爹|炒粿条|寿喜烧" +
+    ")$"
+  );
+  if (pureDishRe.test(n)) return false;
   return true;
 }
 
 // 地点语境闸门：闲聊句“第一是要开心，第二是要健康”不应产出按键
-const OPT_PLACE_CONTEXT_RE = /(?:推荐|建议|地点|景点|地方|去处|餐厅|餐馆|咖啡|馆|店|附近|周边|公里|千米|米外|打卡|评分|位于|路线|导航|前往|出发|地图|公园|花园|广场|博物馆|寺|庙|教堂|塔|街|路|湾|岛|海滩|码头|市场|商场|酒店|乐园|山|湖|Park|Garden|Museum|Bay|Mall|Tower|Temple|Beach|Quay|Street|Hotel|Caf[eé]|Cent(?:er|re)|Square|Market|recommend|suggest|visit|nearby|place|spot|restaurant|route|navigate)/i;
+const OPT_PLACE_CONTEXT_RE = /(?:推荐|建议|地点|景点|地方|去处|餐厅|餐馆|酒楼|酒家|茶楼|茶室|小厨|食府|菜馆|烤鸭店|面馆|米线|私房菜|好店|名店|咖啡|馆|店|附近|周边|离这儿不远|离这不远|公里|千米|米外|打卡|评分|位于|路线|导航|前往|出发|地图|公园|花园|广场|博物馆|寺|庙|教堂|塔|街|路|湾|岛|海滩|码头|市场|商场|酒店|乐园|山|湖|金阁|轩|阁|Park|Garden|Museum|Bay|Mall|Tower|Temple|Beach|Quay|Street|Hotel|Caf[eé]|Cent(?:er|re)|Square|Market|recommend|suggest|visit|nearby|place|spot|restaurant|route|navigate)/i;
 function optHasPlaceContext(text, cands) {
   if (OPT_PLACE_CONTEXT_RE.test(text)) return true;
   return (cands || []).some(c => OPT_POI_SUFFIX_RE.test(c.cn || c.name) || (c.en && OPT_POI_SUFFIX_RE.test(c.en)));
@@ -4924,6 +5318,25 @@ function optExtractByPair(text, rawText, isFinal) {
   return opts;
 }
 
+// ---- 规则 3.5：分号/分句引号成对推荐（如“义安城的“同乐经典”主打传统官府菜与烤鸭；百丽宫的“翡翠金阁”粤式点心很出名”）----
+function optExtractBySemicolonQuoted(text, rawText, isFinal) {
+  if (!/[；;]/.test(text)) return [];
+  const clauses = text.split(/[；;]+/).map(s => s.trim()).filter(Boolean);
+  if (clauses.length < 2) return [];
+  const opts = [];
+  for (const cl of clauses) {
+    const m = cl.match(/[“「『]([^”」』，,。；;！!？?\n]{2,26})[”」』]/);
+    if (!m) continue;
+    const prefix = cl.slice(0, m.index).trim();
+    if (/(?:招牌|主打|特色|必点|推荐菜|品尝|尝尝|试试|打卡|吃|点)\s*(?:是|有|为)?$/.test(prefix)) continue;
+    const cand = cleanPoiCandidate(m[1]);
+    if (cand) optPush(opts, cand, rawText);
+    if (opts.length >= OPT_MAX_ITEMS) break;
+  }
+  if (opts.length >= 2 && !optHasPlaceContext(text, opts)) return [];
+  return opts.length >= 2 ? opts : [];
+}
+
 /**
  * 从 Gemini Live 实时转写文本 + Google Maps grounding 中抽取 2~3 个候选目的地。
  * @param {string} rawText
@@ -4942,7 +5355,7 @@ function extractRealtimeOptions(rawText, groundingMetadata, options) {
   if (!text.trim()) return [];
 
   const titles = optMapsTitles(groundingMetadata);
-  const rules = [optExtractByTag, optExtractByOrdinal, optExtractByPair];
+  const rules = [optExtractByTag, optExtractByOrdinal, optExtractByPair, optExtractBySemicolonQuoted];
   for (const rule of rules) {
     let opts = [];
     try { opts = rule(text, rawText, isFinal); } catch (e) { console.warn("[QuickOption] rule error:", rule.name, e); }

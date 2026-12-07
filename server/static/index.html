@@ -7,7 +7,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Google+Sans:wght@400;500;700&family=Google+Sans+Text:wght@400;500;700&family=Noto+Sans+SC:wght@400;500;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/style.css?v=97">
+<link rel="stylesheet" href="/static/style.css?v=98">
 </head>
 <body>
 
@@ -96,12 +96,21 @@
     <div class="model-selector-wrap" title="选择 Gemini Live 大模型">
       <select id="modelSelect" class="model-select" title="选择 Gemini Live 大模型">
         <option value="models/gemini-4-live" selected>🚀 4.0 Live (极速低延迟)</option>
-        <option value="models/gemini-4-live#thinking">🧠 4.0 Thinking (深度思考)</option>
+        <option value="models/gemini-4-live#thinking">🧠 4.0 Thinking (深度思考 · Beta)</option>
         <option value="models/gemini-3.8-live">✨ 3.8 Live (对照版)</option>
         <option value="models/gemini-3.8-live-extended-thinking">🧠 3.8 Thinking (对照版)</option>
         <option value="models/gemini-3.1-flash-live-preview">⚡ 3.1 Live (经典)</option>
       </select>
       <span class="model-arrow">▾</span>
+    </div>
+
+    <div class="voice-selector-wrap" title="选择语音播报音色">
+      <select id="voiceSelect" class="voice-select" title="选择语音播报音色">
+        <option value="zh-cn-techagent-1" selected>🎙️ 女声 (自然普通话)</option>
+        <option value="zh-cn-concierge-1">🎙️ 男声 (沉稳礼宾)</option>
+        <option value="Aoede">🎙️ Aoede (轻快双语)</option>
+      </select>
+      <span class="voice-arrow">▾</span>
     </div>
 
     <div class="meta-status-pill" title="Live WebSocket 实时连接状态">
@@ -254,11 +263,19 @@
         <div class="mob-model-wrap" title="手机端选择 Gemini Live 模型">
           <select id="mobModelSelect" class="mob-model-select" title="选择模型">
             <option value="models/gemini-4-live" selected>🚀 4.0 Live</option>
-            <option value="models/gemini-4-live#thinking">🧠 4.0 Think</option>
+            <option value="models/gemini-4-live#thinking">🧠 4.0 Think (Beta)</option>
             <option value="models/gemini-3.8-live">✨ 3.8 Live</option>
             <option value="models/gemini-3.8-live-extended-thinking">🧠 3.8 Think</option>
             <option value="models/gemini-3.1-flash-live-preview">⚡ 3.1 Live</option>
           </select>
+        </div>
+        <div class="mob-voice-wrap" title="手机端选择语音音色">
+          <select id="mobileVoiceSelect" class="mob-voice-select" title="选择音色">
+            <option value="zh-cn-techagent-1" selected>🎙️ 女声</option>
+            <option value="zh-cn-concierge-1">🎙️ 男声</option>
+            <option value="Aoede">🎙️ Aoede</option>
+          </select>
+          <span class="mob-voice-arrow">▾</span>
         </div>
         <div class="mob-view-switcher">
           <button class="mob-view-tab active" id="mobTabMap" data-subview="map">🗺️ 地图</button>
@@ -611,12 +628,20 @@
         <div class="ast-model-selector-wrap" title="切换当前助手模型">
           <select id="astModelSelect" class="ast-model-select" title="切换当前助手模型">
             <option value="models/gemini-4-live" selected>Gemini 4 Live (极速低延迟)</option>
-            <option value="models/gemini-4-live#thinking">Gemini 4 Live Thinking (深度思考)</option>
+            <option value="models/gemini-4-live#thinking">Gemini 4 Live Thinking (深度思考 · Beta)</option>
             <option value="models/gemini-3.8-live">Gemini 3.8 Live (对照版)</option>
             <option value="models/gemini-3.8-live-extended-thinking">Gemini 3.8 Live Thinking (对照版)</option>
             <option value="models/gemini-3.1-flash-live-preview">Gemini 3.1 Flash Live (经典)</option>
           </select>
           <span class="ast-model-arrow">▾</span>
+        </div>
+        <div class="ast-voice-selector-wrap" title="切换当前语音音色">
+          <select id="astVoiceSelect" class="ast-voice-select" title="切换当前语音音色">
+            <option value="zh-cn-techagent-1" selected>🎙️ 女声 (自然普通话)</option>
+            <option value="zh-cn-concierge-1">🎙️ 男声 (沉稳礼宾)</option>
+            <option value="Aoede">🎙️ Aoede (轻快双语)</option>
+          </select>
+          <span class="ast-voice-arrow">▾</span>
         </div>
         <span class="ast-live-pill"><span class="ast-live-dot"></span> LIVE</span>
       </div>
@@ -712,7 +737,7 @@
 </div>
 
 <script src="/config"></script>
-<script src="/static/app.js?v=122"></script>
-<script src="/static/duplex.js?v=122"></script>
+<script src="/static/app.js?v=124"></script>
+<script src="/static/duplex.js?v=123"></script>
 </body>
 </html>

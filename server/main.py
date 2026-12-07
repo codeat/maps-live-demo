@@ -408,14 +408,28 @@ async def directions(request):
 
 
 def classify_upstream_close(code, reason):
-    """v121: 把上游 Gemini Live WebSocket 关闭/错误原因归类：quota（配额/限速 429）/ capacity（容量不足）/ normal / other。
-    用于日志留痕 + 透传给浏览器做差异化退避（客户 sei-ai-test 事故的教训：拿不到关闭原因就只能盲目 2s 一次重连，自己打出重连风暴）。"""
+    """v123: 把上游 Gemini Live WebSocket 关闭/错误原因精确归类：
+    idle（1008 空闲超时/过期会话）/ quota（真实 429 配额或限速）/ capacity（瞬时容量不足）/
+    protocol（1007 协议/参数拒绝）/ policy（其他 1008）/ normal / other。
+    避免将正常 2 分钟空闲超时 (code=1008, client inactivity) 误判为配额超限而触发假告警和 180s 僵尸重连死循环。"""
     text = (reason or "")
     low = text.lower()
-    if any(k in low for k in ("quota", "resource_exhausted", "exceeded", "rate limit", "429", "billing")) or code in (429, 1008):
+    if code == 1008 and any(k in low for k in (
+        "inactivity", "session not found", "session expired", "expired", "already connected"
+    )):
+        return "idle"
+    if code == 429 or any(k in low for k in (
+        "quota", "429", "resource_exhausted", "billing", "rate limit", "too many requests"
+    )):
         return "quota"
-    if any(k in low for k in ("resource exhausted", "overloaded", "try again later", "unavailable", "503")):
+    if any(k in low for k in ("overloaded", "try again later", "unavailable", "503")):
         return "capacity"
+    if "resource exhausted" in low:
+        return "quota"
+    if code == 1007:
+        return "protocol"
+    if code == 1008:
+        return "policy"
     if code in (1000, 1001):
         return "normal"
     return "other"
@@ -423,7 +437,12 @@ def classify_upstream_close(code, reason):
 
 async def ws_proxy(request):
     """浏览器 <-> 本服务 <-> Google Live API 的双向透传（长连接全双工版 + 全链路本地事件记录）。"""
-    ws_proxy.n = getattr(ws_proxy, "n", 0) + 1
+    if not hasattr(ws_proxy, "n"):
+        try:
+            ws_proxy.n = analytics.get_max_client_id()
+        except Exception:  # noqa: BLE001
+            ws_proxy.n = 0
+    ws_proxy.n += 1
     cid = ws_proxy.n
     client = web.WebSocketResponse(max_msg_size=16 * 1024 * 1024, heartbeat=30)
     await client.prepare(request)
@@ -479,9 +498,13 @@ async def ws_proxy(request):
                     if "clientContent" in parsed:
                         turns = parsed["clientContent"].get("turns", [])
                         for turn in turns:
+                            turn_has_text = False
                             for part in turn.get("parts", []):
-                                if "text" in part:
+                                if part.get("text"):
                                     log_user_msg(cid, part["text"], source="client_text")
+                                    turn_has_text = True
+                            if turn_has_text:
+                                analytics.session_bump(cid, "user_turns")
                     elif "realtimeInput" in parsed:
                         ri = parsed["realtimeInput"]
                         if "audio" in ri:
@@ -493,6 +516,7 @@ async def ws_proxy(request):
                                 log_event("VOICE", f"全双工音频流持续中，累计 {n_audio} 帧 (~{n_audio // 25}s)", client_id=cid)
                         if "text" in ri and ri["text"]:
                             log_user_msg(cid, ri["text"], source="client_realtime_text")
+                            analytics.session_bump(cid, "user_turns")
                         if ri.get("audioStreamEnd"):
                             log_event("VOICE", f"客户端关闭麦克风 (audioStreamEnd)，本段共 {n_audio} 帧", client_id=cid)
                             n_audio = 0
@@ -508,8 +532,15 @@ async def ws_proxy(request):
                         resume = bool((parsed["setup"].get("sessionResumption") or {}).get("handle"))
                         gc = parsed["setup"].get("generationConfig", {}) or {}
                         thinking = (gc.get("thinkingConfig") or {}).get("thinkingLevel", "无")
+                        sc_cfg = gc.get("speechConfig") or {}
+                        lang_code = sc_cfg.get("languageCode") or "默认"
+                        voice_name = (
+                            ((sc_cfg.get("voiceConfig") or {}).get("prebuiltVoiceConfig") or {}).get("voiceName")
+                            or "默认"
+                        )
                         analytics.session_set_model(cid, model_name, str(thinking))
-                        log_event("WS_CONN", f"setup: 模型={model_name} 思考={thinking} 服务端VAD={'关' if aad.get('disabled') else '开'} "
+                        log_event("WS_CONN", f"setup: 模型={model_name} 思考={thinking} 音色={voice_name} 语种={lang_code} "
+                                             f"服务端VAD={'关' if aad.get('disabled') else '开'} "
                                              f"activityHandling={ric.get('activityHandling', 'default')} 续接句柄={'有' if resume else '无'}",
                                   client_id=cid)
                 except Exception:
@@ -524,6 +555,7 @@ async def ws_proxy(request):
         # v121: 不能用 `async for msg in upstream`——aiohttp 的异步迭代器遇到 CLOSE/CLOSING/CLOSED 帧会直接 StopAsyncIteration，
         # 循环体永远看不到关闭码与原因（这正是此前“只看到会话通道关闭、说不出是哪条配额”的根因）。改用显式 receive() 拿到 CLOSE 帧的 code/reason。
         awaiting_tool_followup = False
+        just_completed_turn = False
         while True:
             try:
                 msg = await upstream.receive()
@@ -539,37 +571,50 @@ async def ws_proxy(request):
                         parsed = json.loads(raw_text)
                         sc = parsed.get("serverContent", {})
                         if "inputTranscription" in sc and sc["inputTranscription"].get("text"):
+                            just_completed_turn = False
                             log_user_msg(cid, sc["inputTranscription"]["text"], source="voice_asr")
                             analytics.session_bump(cid, "user_turns")
                         if "outputTranscription" in sc and sc["outputTranscription"].get("text"):
                             awaiting_tool_followup = False
+                            just_completed_turn = False
                             log_model_msg(cid, sc["outputTranscription"]["text"], is_final=False)
                         if "modelTurn" in sc:
                             for part in sc["modelTurn"].get("parts", []):
                                 if "inlineData" in part or "text" in part:
                                     awaiting_tool_followup = False
+                                    just_completed_turn = False
                                 if "text" in part:
                                     log_model_msg(cid, part["text"], is_final=False)
                         if sc.get("interrupted"):
                             awaiting_tool_followup = False
+                            just_completed_turn = False
                             analytics.session_bump(cid, "interrupts")
                             log_event("MODEL_TURN", "大模型播报被打断 (interrupted) —— 用户开口 / 新指令", client_id=cid)
                         if sc.get("turnComplete"):
                             inter_status = sc.get("interactionStatus")
                             if inter_status == "IN_PROGRESS":
+                                just_completed_turn = False
                                 log_event("MODEL_TURN", "大模型中间播报结束 (turnComplete, interactionStatus=IN_PROGRESS)", client_id=cid)
                             elif awaiting_tool_followup and not inter_status:
                                 awaiting_tool_followup = False
                                 log_event("MODEL_TURN", "大模型工具调用子轮结束 (turnComplete, awaiting toolResponse followup)", client_id=cid)
                             else:
                                 awaiting_tool_followup = False
+                                just_completed_turn = True
                                 analytics.session_bump(cid, "model_turns")
                                 suffix = f", interactionStatus={inter_status}" if inter_status else ""
                                 log_event("MODEL_TURN", f"大模型本轮响应全部结束 (turnComplete{suffix})", client_id=cid)
+                        elif sc.get("interactionStatus") == "IDLE":
+                            awaiting_tool_followup = False
+                            if not just_completed_turn:
+                                just_completed_turn = True
+                                analytics.session_bump(cid, "model_turns")
+                                log_event("MODEL_TURN", "大模型本轮响应全部结束 (interactionStatus=IDLE)", client_id=cid)
                         if parsed.get("goAway"):
                             log_event("WS_CONN", f"上游 goAway，剩余 {parsed['goAway'].get('timeLeft')}，前端将带句柄续接", client_id=cid)
                         if "toolCall" in parsed:
                             awaiting_tool_followup = True
+                            just_completed_turn = False
                             for fc in parsed["toolCall"].get("functionCalls", []):
                                 log_tool_call(cid, fc.get("name", "unknown"), fc.get("args", {}))
                                 analytics.session_bump(cid, "tool_calls")
@@ -578,7 +623,7 @@ async def ws_proxy(request):
                             err = parsed["error"]
                             err_text = json.dumps(err, ensure_ascii=False)[:600]
                             kind = classify_upstream_close(err.get("code"), err_text)
-                            log_event("UPSTREAM_ERROR" if kind == "other" else "QUOTA",
+                            log_event("QUOTA" if kind == "quota" else "UPSTREAM_ERROR",
                                       f"上游返回错误帧 ({kind}): {err_text}", level="ERROR", client_id=cid)
                         if "groundingMetadata" in sc:
                             gm = sc["groundingMetadata"]
@@ -608,9 +653,10 @@ async def ws_proxy(request):
                     upstream_close["code"] = upstream.close_code or 1005
                     upstream_close["reason"] = ""
                 kind = classify_upstream_close(upstream_close["code"], upstream_close["reason"])
+                close_lvl = "ERROR" if kind in ("quota", "capacity", "protocol") else ("WARN" if kind == "policy" else "INFO")
                 log_event("QUOTA" if kind == "quota" else "WS_CONN",
                           f"上游 Gemini Live 通道关闭 kind={kind} code={upstream_close['code']} reason={upstream_close['reason'] or '(无)'}",
-                          level="ERROR" if kind in ("quota", "capacity") else "INFO", client_id=cid)
+                          level=close_lvl, client_id=cid)
                 break
 
     async def watchdog():

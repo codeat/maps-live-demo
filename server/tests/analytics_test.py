@@ -192,12 +192,18 @@ def main():
     assert_("T10 会话明细模型名已去掉 models/ 前缀",
             all(not x["model_short"].startswith("models/") for x in s["recent_sessions"]))
 
-    # ---------------- T11 重复 session_start 不产生重复会话（断线重连幂等）----------------
+    # ---------------- T11 重复 session_start 不产生重复会话且不覆写历史计数（DEF-10）----------------
     analytics.session_start(101, "203.0.113.5", UA_CHROME_MAC, v1)
+    analytics.session_set_model(101, "models/should-not-overwrite", "HIGH")
     analytics.session_end(101)
     s = analytics.get_stats(days=30)
     assert_("T11 相同 client_id 重复开启仅保留一条会话", s["totals"]["sessions"] == 2,
             str(s["totals"]["sessions"]))
+    assert_("T11 重复 session_start/end 不覆写已有历史会话计数与模型",
+            s["totals"]["user_turns"] == 4 and s["totals"]["model_turns"] == 2 and
+            s["totals"]["tool_calls"] == 3 and s["totals"]["searches"] == 1 and
+            {m["model"] for m in s["by_model"]} == {"models/gemini-3.8-live", "models/gemini-3.1-flash-live-preview"},
+            str(s["totals"]))
 
     # ---------------- T12 数据持久化：重连数据库后数据仍在 ----------------
     analytics._conn.close()
@@ -244,6 +250,129 @@ def main():
     assert_("T15 recent_sessions 中 Gemini 4 Live LOW 附带 (LOW) 档位标识",
             g4_recent.get(201) == "gemini-4-live" and g4_recent.get(202) == "gemini-4-live (LOW)",
             str(g4_recent))
+
+    # ---------------- T16 DEF-10: get_max_client_id 跨重启递增 + INSERT OR IGNORE 防覆写 ----------------
+    assert_("T16 get_max_client_id 返回当前最大历史 client_id (202)",
+            analytics.get_max_client_id() == 202, str(analytics.get_max_client_id()))
+    analytics._conn.close()
+    analytics._conn = None
+    analytics._live_sessions.clear()
+    assert_("T16 重连数据库（模拟服务重启）后 get_max_client_id 仍返回 202",
+            analytics.get_max_client_id() == 202, str(analytics.get_max_client_id()))
+    dup_ok = analytics.session_start(201, "198.51.100.88", UA_CHROME_MAC, v2)
+    analytics.session_set_model(201, "models/evil-overwrite", "HIGH")
+    analytics.session_end(201)
+    assert_("T16 对已存在 client_id=201 再次 session_start 返回 False 且不覆写", dup_ok is False)
+    next_cid = analytics.get_max_client_id() + 1
+    assert_("T16 新会话单调递增至 203 并成功落库",
+            next_cid == 203 and analytics.session_start(next_cid, "203.0.113.5", UA_CHROME_MAC, v1) is True)
+    analytics.session_set_model(next_cid, "models/gemini-4-live", "MINIMAL")
+    analytics.session_bump(next_cid, "user_turns", 2)
+    analytics.session_bump(next_cid, "model_turns", 2)
+    analytics.session_bump(next_cid, "searches", 1)
+    analytics.session_end(next_cid)
+    s_post = analytics.get_stats(days=30)
+    post_models = {m["model"]: m for m in s_post["by_model"]}
+    assert_("T16 重启后历史 201 完好保留，且新会话 203 正常累计（共 2 条 MINIMAL）",
+            post_models.get("models/gemini-4-live", {}).get("sessions") == 2 and
+            post_models.get("models/gemini-4-live", {}).get("user_turns") == 3 and
+            "models/evil-overwrite" not in post_models,
+            str(post_models))
+
+    # ---------------- T17 by_model 补齐 model_turns / searches + get_stats 零写盘轮询 ----------------
+    assert_("T17 by_model 包含 model_turns 与 searches 且聚合准确",
+            post_models["models/gemini-3.8-live"].get("model_turns") == 2 and
+            post_models["models/gemini-3.8-live"].get("searches") == 1 and
+            post_models["models/gemini-4-live"].get("model_turns") == 3 and
+            post_models["models/gemini-4-live"].get("searches") == 1 and
+            post_models["models/gemini-4-live (thinking:LOW)"].get("model_turns") == 2,
+            str(post_models))
+    init_calls = []
+    orig_init = analytics.init_db
+    analytics.init_db = lambda: (init_calls.append(1), orig_init())[1]
+    try:
+        analytics.get_stats(days=30)
+        analytics.get_stats(days=7)
+    finally:
+        analytics.init_db = orig_init
+    assert_("T17 get_stats 轮询不再重复触发 init_db 写操作", len(init_calls) == 0, str(init_calls))
+    assert_("T17 checkpoint_wal(PASSIVE) 可正常执行", analytics.checkpoint_wal("PASSIVE") is True)
+
+    # ---------------- T18 DEF-12: logger.py 只读延迟打开 + WARN/ERROR/TOOL 过滤 ----------------
+    import json
+    import subprocess
+    import logger as logger_mod
+
+    # 1) 验证 fresh import logger/view_logs 时 RotatingFileHandler(delay=True) 不建立写句柄
+    sub = subprocess.run(
+        [
+            sys.executable, "-c",
+            "import sys; sys.path.insert(0, %r); import logger, view_logs; "
+            "fh = [h for h in logger.logger.handlers if hasattr(h, 'delay')][0]; "
+            "print(fh.delay, fh.stream is None)" % SERVER_DIR,
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    assert_("T18 import logger/view_logs 启用 delay=True 且不打开写句柄 (防非 root PermissionError)",
+            sub.stdout.strip() == "True True", sub.stdout.strip())
+
+    # 2) 验证对 0444 只读日志文件创建 delay=True Handler 不抛 PermissionError
+    ro_dir = tempfile.mkdtemp(prefix="mllog_ro_")
+    ro_log = os.path.join(ro_dir, "maps_live.log")
+    ro_jsonl = os.path.join(ro_dir, "events.jsonl")
+    sample_lines = [
+        "[2026-12-07 10:00:00.001] [INFO] [WS_CONN] [client #1] 正常连接",
+        "[2026-12-07 10:00:01.002] [WARNING] [NAVIGATION] [client #1] 路线规划异常",
+        "[2026-12-07 10:00:02.003] [WARN] [WS_CONN] [client #1] 兼容旧格式告警",
+        "[2026-12-07 10:00:03.004] [ERROR] [QUOTA] [client #1] 429 配额超限",
+        "[2026-12-07 10:00:04.005] [CRITICAL] [WS_CONN] [client #1] 严重故障",
+        "[2026-12-07 10:00:05.006] [INFO] [TOOL_CALL] [client #1] 函数调用触发: start_navigation",
+        "[2026-12-07 10:00:05.180] [INFO] [TOOL_RESP] [client #1] 函数返回下发: start_navigation",
+    ]
+    with open(ro_log, "w", encoding="utf-8") as f:
+        f.write("\n".join(sample_lines) + "\n")
+    sample_events = [
+        {"timestamp": "2026-12-07 10:00:00.001", "category": "WS_CONN", "level": "INFO", "message": "ok"},
+        {"timestamp": "2026-12-07 10:00:01.002", "category": "NAVIGATION", "level": "WARN", "message": "w1"},
+        {"timestamp": "2026-12-07 10:00:02.003", "category": "WS_CONN", "level": "WARNING", "message": "w2"},
+        {"timestamp": "2026-12-07 10:00:03.004", "category": "QUOTA", "level": "ERROR", "message": "e1"},
+        {"timestamp": "2026-12-07 10:00:05.006", "category": "TOOL_CALL", "level": "INFO", "message": "tc"},
+        {"timestamp": "2026-12-07 10:00:05.180", "category": "TOOL_RESP", "level": "INFO", "message": "tr"},
+    ]
+    with open(ro_jsonl, "w", encoding="utf-8") as f:
+        for ev in sample_events:
+            f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+    os.chmod(ro_log, 0o444)
+    os.chmod(ro_jsonl, 0o444)
+    try:
+        from logging.handlers import RotatingFileHandler
+        ro_fh = RotatingFileHandler(ro_log, maxBytes=1024, backupCount=1, encoding="utf-8", delay=True)
+        assert_("T18 对 0444 只读日志文件初始化 RotatingFileHandler(delay=True) 无异常", ro_fh.stream is None)
+        orig_txt, orig_js = logger_mod.TEXT_LOG_PATH, logger_mod.JSONL_LOG_PATH
+        logger_mod.TEXT_LOG_PATH, logger_mod.JSONL_LOG_PATH = ro_log, ro_jsonl
+        try:
+            warn_lines = logger_mod.get_recent_logs(limit=50, level="WARN")
+            err_lines = logger_mod.get_recent_logs(limit=50, level="ERROR")
+            tool_lines = logger_mod.get_recent_logs(limit=50, category=("TOOL_CALL", "TOOL_RESP"))
+            ev_err = logger_mod.get_recent_events(limit=50, level="WARN")
+            ev_tools = logger_mod.get_recent_events(limit=50, category=("TOOL_CALL", "TOOL_RESP"))
+        finally:
+            logger_mod.TEXT_LOG_PATH, logger_mod.JSONL_LOG_PATH = orig_txt, orig_js
+        assert_("T18 get_recent_logs(level='WARN') 匹配 [WARNING]/[WARN]/[ERROR]/[CRITICAL] 共 4 条",
+                len(warn_lines) == 4, str(warn_lines))
+        assert_("T18 get_recent_logs(level='ERROR') 匹配 [ERROR]/[CRITICAL] 共 2 条",
+                len(err_lines) == 2, str(err_lines))
+        assert_("T18 get_recent_logs(category=('TOOL_CALL','TOOL_RESP')) 同时含调用与返回",
+                len(tool_lines) == 2, str(tool_lines))
+        assert_("T18 get_recent_events(level='WARN') 供 --json --errors 生效 (3 条)",
+                len(ev_err) == 3 and [e["level"] for e in ev_err] == ["WARN", "WARNING", "ERROR"],
+                str(ev_err))
+        assert_("T18 get_recent_events(category=('TOOL_CALL','TOOL_RESP')) 供 --json --tools 生效 (2 条)",
+                len(ev_tools) == 2 and [e["category"] for e in ev_tools] == ["TOOL_CALL", "TOOL_RESP"],
+                str(ev_tools))
+    finally:
+        os.chmod(ro_log, 0o644)
+        os.chmod(ro_jsonl, 0o644)
 
     print(f"\n{passed} passed, {failed} failed")
     sys.exit(1 if failed else 0)

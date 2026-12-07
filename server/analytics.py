@@ -46,6 +46,10 @@ _TABLET_RE = re.compile(r"ipad|android(?!.*mobile)|tablet", re.I)
 
 _lock = threading.Lock()
 _conn = None
+_initialized_db_path = None
+_sessions_since_checkpoint = 0
+_WAL_CHECKPOINT_EVERY = 10
+_WAL_CHECKPOINT_BYTES = 512 * 1024
 _geo_cache = {}          # ip -> (city, country)
 _scanner_ips = set()     # 触发过漏洞探测的 IP 自动归为 bot
 _live_sessions = {}      # client_id -> 运行中的会话累计计数
@@ -64,8 +68,28 @@ def _connect():
     return _conn
 
 
+def _ensure_initialized():
+    """确保当前 DB_PATH 已完成一次建表初始化，避免每次读取轮询重复写库。"""
+    if _initialized_db_path != DB_PATH:
+        init_db()
+
+
+def checkpoint_wal(mode: str = "PASSIVE") -> bool:
+    """触发非阻塞 WAL checkpoint，防止 analytics.db-wal 长期膨胀。"""
+    if mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
+        mode = "PASSIVE"
+    try:
+        with _lock:
+            c = _connect()
+            c.execute(f"PRAGMA wal_checkpoint({mode})")
+        return True
+    except Exception:
+        return False
+
+
 def init_db():
     """建表与建索引（幂等，可重复调用）。"""
+    global _initialized_db_path
     with _lock:
         c = _connect()
         c.executescript(
@@ -164,7 +188,21 @@ def init_db():
             "UPDATE api_calls SET is_bot=1 WHERE ip IN (SELECT DISTINCT ip FROM visits WHERE is_bot=1)"
         )
         c.commit()
+        try:
+            c.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        except Exception:
+            pass
+        _initialized_db_path = DB_PATH
     return True
+
+
+def get_max_client_id() -> int:
+    """返回 sessions 表中历史最大 client_id，供服务端跨重启单调递增，防覆写旧会话。"""
+    _ensure_initialized()
+    with _lock:
+        c = _connect()
+        row = c.execute("SELECT COALESCE(MAX(client_id), 0) AS max_id FROM sessions").fetchone()
+        return int(row["max_id"] or 0) if row else 0
 
 
 # --------------------------------------------------------------------------- #
@@ -315,30 +353,35 @@ def record_api_call(endpoint: str, method: str, status: int, duration_ms: float,
         c.commit()
 
 
-def session_start(client_id: int, ip: str, ua: str, visitor_id: str = ""):
-    """Live WebSocket 会话开始。"""
+def session_start(client_id: int, ip: str, ua: str, visitor_id: str = "") -> bool:
+    """Live WebSocket 会话开始（INSERT OR IGNORE 严禁覆写已有历史 client_id 行）。"""
+    _ensure_initialized()
     ts_ms, day, _ = _now()
     city, country = _geo_cache.get(ip, ("", ""))
-    _live_sessions[client_id] = {
-        "user_turns": 0, "model_turns": 0, "tool_calls": 0,
-        "interrupts": 0, "audio_frames": 0, "searches": 0,
-    }
     with _lock:
         c = _connect()
-        c.execute(
-            "INSERT OR REPLACE INTO sessions (client_id, ts_ms, day, visitor_id, ip, city, country,"
+        cur = c.execute(
+            "INSERT OR IGNORE INTO sessions (client_id, ts_ms, day, visitor_id, ip, city, country,"
             " model, started_ms, is_bot) VALUES (?,?,?,?,?,?,?,?,?,?)",
             (client_id, ts_ms, day, visitor_id, ip, city, country, "", ts_ms,
              1 if is_bot_ua(ua) else 0),
         )
         c.commit()
+        inserted = cur.rowcount > 0
+    if inserted:
+        _live_sessions[client_id] = {
+            "user_turns": 0, "model_turns": 0, "tool_calls": 0,
+            "interrupts": 0, "audio_frames": 0, "searches": 0,
+        }
+    return inserted
 
 
 def session_set_model(client_id: int, model: str, thinking: str = ""):
-    """收到 setup 帧后回填本次会话使用的模型。"""
+    """收到 setup 帧后回填本次会话使用的模型（不覆写已结束的历史会话）。"""
+    _ensure_initialized()
     with _lock:
         c = _connect()
-        c.execute("UPDATE sessions SET model=?, thinking=? WHERE client_id=?",
+        c.execute("UPDATE sessions SET model=?, thinking=? WHERE client_id=? AND ended_ms IS NULL",
                   (model or "", thinking or "", client_id))
         c.commit()
 
@@ -352,13 +395,20 @@ def session_bump(client_id: int, field: str, delta: int = 1):
 
 
 def session_end(client_id: int):
-    """会话结束：把内存累计值一次性落库（避免每帧写盘）。"""
+    """会话结束：把内存累计值一次性落库（避免每帧写盘，且不覆写已结束的历史会话）。"""
+    global _sessions_since_checkpoint
+    _ensure_initialized()
     s = _live_sessions.pop(client_id, None)
     ts_ms, _, _ = _now()
+    need_checkpoint = False
     with _lock:
         c = _connect()
-        row = c.execute("SELECT started_ms FROM sessions WHERE client_id=?", (client_id,)).fetchone()
-        started = row["started_ms"] if row else ts_ms
+        row = c.execute("SELECT started_ms, ended_ms FROM sessions WHERE client_id=?", (client_id,)).fetchone()
+        if not row:
+            return
+        if s is None and row["ended_ms"] is not None:
+            return
+        started = row["started_ms"]
         duration_s = max(0.0, (ts_ms - (started or ts_ms)) / 1000.0)
         s = s or {}
         frames = s.get("audio_frames", 0)
@@ -370,6 +420,22 @@ def session_end(client_id: int):
              s.get("searches", 0), client_id),
         )
         c.commit()
+        _sessions_since_checkpoint += 1
+        wal_path = DB_PATH + "-wal"
+        if _sessions_since_checkpoint >= _WAL_CHECKPOINT_EVERY:
+            need_checkpoint = True
+        elif os.path.exists(wal_path):
+            try:
+                if os.path.getsize(wal_path) >= _WAL_CHECKPOINT_BYTES:
+                    need_checkpoint = True
+            except OSError:
+                pass
+        if need_checkpoint:
+            _sessions_since_checkpoint = 0
+            try:
+                c.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            except Exception:
+                pass
 
 
 def record_tool_event(client_id: int, tool_name: str, args: dict = None):
@@ -403,8 +469,8 @@ def _one(sql, params=()):
 
 
 def get_stats(days: int = 30, include_bots: bool = False) -> dict:
-    """产出看板所需的全部聚合指标。"""
-    init_db()
+    """产出看板所需的全部聚合指标（纯只读查询，不再每次轮询写库）。"""
+    _ensure_initialized()
     since_day = (datetime.now() - timedelta(days=max(1, days) - 1)).strftime("%Y-%m-%d")
     today = datetime.now().strftime("%Y-%m-%d")
     bot_f = "" if include_bots else " AND is_bot=0"
@@ -455,7 +521,9 @@ def get_stats(days: int = 30, include_bots: bool = False) -> dict:
         f" THEN model || ' (thinking:' || UPPER(thinking) || ')'"
         f" ELSE model END AS model,"
         f" COUNT(*) AS sessions, COALESCE(SUM(user_turns),0) AS user_turns,"
-        f" COALESCE(SUM(tool_calls),0) AS tool_calls, COALESCE(SUM(interrupts),0) AS interrupts,"
+        f" COALESCE(SUM(model_turns),0) AS model_turns,"
+        f" COALESCE(SUM(tool_calls),0) AS tool_calls, COALESCE(SUM(searches),0) AS searches,"
+        f" COALESCE(SUM(interrupts),0) AS interrupts,"
         f" ROUND(COALESCE(SUM(audio_seconds),0)/60.0,1) AS voice_minutes,"
         f" ROUND(COALESCE(AVG(duration_s),0),1) AS avg_duration_s"
         f" FROM sessions WHERE day>=?{bot_f} GROUP BY 1 ORDER BY sessions DESC", (since_day,))
