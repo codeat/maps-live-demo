@@ -469,6 +469,7 @@ function armLateAudioGate(reason, untilTurnComplete) {
   lateAudioGate.reason = reason || "barge-in";
   lateAudioGate.untilTurnComplete = !!untilTurnComplete;
   lateAudioGate.until = Date.now() + (untilTurnComplete ? ECHO_TURN_MUTE_MS : LATE_AUDIO_DROP_MS);
+  lateAudioGate.dropped = 0;
   lateAudioGate.armed++;
   console.log(`[BargeIn] 迟到音频丢弃门已布置 (${lateAudioGate.reason})`);
   return true;
@@ -2702,6 +2703,7 @@ function connect() {
     if (sc.inputTranscription && sc.inputTranscription.text) {
       window.__foreignRescueSent = false;
       window.__ordinalApologyRescued = false;
+      const prevTurnStartTs = (typeof window !== "undefined" && window.DuplexVoice && window.DuplexVoice.turnStartTs) || 0;
       const wasNewVoiceTurn = (typeof window !== "undefined") && (
         Boolean(window.__awaitingNewModelTurn) ||
         !sceneLock ||
@@ -2712,7 +2714,8 @@ function connect() {
         // 用 duplexReady 而不是 micOn：用户刚关麦时服务端仍会把已 flush 的最后一句转写下发，这一句也要按新一轮处理，
         // 不能拼接到上一条提问后面。
         window.DuplexVoice.acceptInputTranscription(sc.inputTranscription.text);
-        if (wasNewVoiceTurn && !(window.DuplexVoice && window.DuplexVoice.turnIsEcho)) {
+        const startedNewTurn = wasNewVoiceTurn || (window.DuplexVoice && window.DuplexVoice.turnStartTs !== prevTurnStartTs);
+        if (startedNewTurn && !(window.DuplexVoice && window.DuplexVoice.turnIsEcho)) {
           newUserTurnSinceNavTool = true;
           window.__newUserTurnSinceNavTool = true;
         }
@@ -2746,7 +2749,7 @@ function connect() {
         prepareRouteAndModeSelection(ordDest, selectedTravelMode || "DRIVING");
       }
     }
-    if (sc.outputTranscription && sc.outputTranscription.text) {
+    if (sc.outputTranscription && sc.outputTranscription.text && !shouldDropLateAudio()) {
       if (typeof window !== "undefined") {
         window.__toolFollowupSeenOutput = true;
         window.__awaitingToolFollowupUntil = 0;
@@ -2810,7 +2813,7 @@ function connect() {
     }
 
     (sc.modelTurn && sc.modelTurn.parts || []).forEach(p => {
-      if (p.text && !currentModelTranscript.includes(p.text)) {
+      if (p.text && !currentModelTranscript.includes(p.text) && !shouldDropLateAudio()) {
         if (typeof window !== "undefined") {
           window.__toolFollowupSeenOutput = true;
           window.__awaitingToolFollowupUntil = 0;
@@ -2840,13 +2843,16 @@ function connect() {
         checkAndTriggerSmartNavigation(currentUserTranscript, currentModelTranscript, sc.groundingMetadata, false);
       }
       if (p.inlineData && p.inlineData.data) {
-        if (typeof window !== "undefined") {
-          window.__toolFollowupSeenOutput = true;
-          window.__awaitingToolFollowupUntil = 0;
-          if (window.__toolFollowupTimer) { clearTimeout(window.__toolFollowupTimer); window.__toolFollowupTimer = null; }
-          if (window.__thinkingSlowTimer) { clearTimeout(window.__thinkingSlowTimer); window.__thinkingSlowTimer = null; }
+        const lateBlocked = lateAudioGate.active && Date.now() <= lateAudioGate.until;
+        if (!lateBlocked) {
+          if (typeof window !== "undefined") {
+            window.__toolFollowupSeenOutput = true;
+            window.__awaitingToolFollowupUntil = 0;
+            if (window.__toolFollowupTimer) { clearTimeout(window.__toolFollowupTimer); window.__toolFollowupTimer = null; }
+            if (window.__thinkingSlowTimer) { clearTimeout(window.__thinkingSlowTimer); window.__thinkingSlowTimer = null; }
+          }
+          prepareFreshModelTurnIfNeeded();
         }
-        prepareFreshModelTurnIfNeeded();
         playPcm(p.inlineData.data);
       }
     });
@@ -3032,7 +3038,7 @@ function connect() {
         // 2) 绝不向 models/gemini-4-live 发送 fnRespObj.scheduling="SILENT"（上游实测拒绝并断连 code=1007: Function response scheduling is not supported for this model.）。
         const spokeNavPrefix = Boolean(
           currentModelTranscript &&
-          /(?:好的|没问题|马上|正在|为[您你]|规划|开启|带[您你])/.test(currentModelTranscript)
+          /(?:好的|没问题|马上|正在|为[您你]|规划|开启|带[您你]|那?咱们(?:就)?去|那就去|这就(?:带[您你])?去)/.test(currentModelTranscript)
         );
         const alreadySpokeConfirmation = Boolean(
           !needOrdinalCorrection &&

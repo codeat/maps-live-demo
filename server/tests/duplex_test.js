@@ -345,7 +345,11 @@ const MODEL_TEXT = "为您推荐两个打卡点：第一家是滨海湾花园，
     h.pushFrame(0.05);
     assert("T3 第 3 帧开门", h.D().gateOpen === true && h.D().stats().gateOpens === 1);
     const flushed = h.audioFrames().slice(n1);
-    assert("T3 开门瞬间补发完整 preRoll 预卷 + 当前帧（都是真实音频）", flushed.length === h.D().CFG.preRollFrames + 1 && flushed.every(d => d !== SILENCE_B64), "flushed=" + flushed.length);
+    assert("T3 开门瞬间补发 preRoll(≤2帧) + pendingConfirm(2帧 0超发) + 当前帧（共 5 帧真实音频，帧债=2）",
+      flushed.length === h.D().CFG.preRollFrames + (h.D().CFG.gateOpenFrames - 1) + 1 &&
+      flushed.every(d => d !== SILENCE_B64) &&
+      h.D().stats().silenceDebt === h.D().CFG.preRollFrames,
+      "flushed=" + flushed.length + " debt=" + h.D().stats().silenceDebt);
     assert("T3 开门即闪避到 -18dB", h.g().masterGain.gain.target === 0.12, "target=" + h.g().masterGain.gain.target);
     h.advance(100);
     assert("T3 状态机进入 user_speaking", h.bodyCls.has("duplex-user_speaking"));
@@ -503,7 +507,7 @@ const MODEL_TEXT = "为您推荐两个打卡点：第一家是滨海湾花园，
 
   // ---------------- T10 语义回声侦测：只判连续 ≥8 字/词逐字重合；逐级升级；短答不误杀 ----------------
   {
-    const h = makeHarness();                                   // Chromium UA、无 RTCPeerConnection（回环切换会失败但计数逻辑照常）
+    const h = makeHarness({ rtc: true });                      // Chromium UA + 支持 RTCPeerConnection（验证真实回环通道升级与计数重置）
     await h.D().start("console");
     // 模型开口（对上一轮的回复）：转写 + 300ms 音频 + 播报期间至少一帧（记录 lastSpeakerBusyTs）
     const speak = async () => {
@@ -518,8 +522,9 @@ const MODEL_TEXT = "为您推荐两个打卡点：第一家是滨海湾花园，
     // 回声 1：扬声器泄漏被服务端听成用户说话
     await speak();
     await asr(echoAsr);
+    for (let i = 0; i < 4; i++) await new Promise(r => setImmediate(r));
     assert("T10 回声轮 1：ASR 与播报连续 ≥8 词元重合 → 不上屏", !h.calls.userBroadcasts.includes(echoAsr) && h.D().stats().echoTurns === 1);
-    assert("T10 回声轮 1：Chromium 首次 → 尝试切换回环播放通道", h.D().sinkEscalated === true && h.calls.toasts.some(t => /回环/.test(t)));
+    assert("T10 回声轮 1：Chromium 首次 → 真实切换到回环播放通道且 sinkEscalated=true", h.D().sinkEscalated === true && h.F.getAudioSinkMode() === "loopback" && h.calls.toasts.some(t => /回环/.test(t)));
     await speak(); await tc();                                 // 模型对回声轮的回复 + 收尾（回复本身又会泄漏）
     // 回声 2（通道切换后重新计数：第 1 次）
     await asr(echoAsr);
@@ -768,10 +773,11 @@ const MODEL_TEXT = "为您推荐两个打卡点：第一家是滨海湾花园，
   // ---------------- T22 防扬声器回声自打断 + 多轮双讲语音打断守护（3.8 Live） ----------------
   {
     const h = makeHarness();
-    assert("T22a 服务端 VAD 启用 START_SENSITIVITY_HIGH + END_SENSITIVITY_LOW + 500ms 前置缓冲（防漏掉‘额，有’句首与‘吗’句尾）",
+    assert("T22a 服务端 VAD 启用 START_SENSITIVITY_HIGH + END_SENSITIVITY_HIGH + 200ms 前置缓冲 + 320ms 断句（防 4.0/3.8 Live ACTIVITY_END 卡死）",
       h.D().setupExtras().realtimeInputConfig.automaticActivityDetection.startOfSpeechSensitivity === "START_SENSITIVITY_HIGH" &&
-      h.D().setupExtras().realtimeInputConfig.automaticActivityDetection.endOfSpeechSensitivity === "END_SENSITIVITY_LOW" &&
-      h.D().setupExtras().realtimeInputConfig.automaticActivityDetection.prefixPaddingMs === 500);
+      h.D().setupExtras().realtimeInputConfig.automaticActivityDetection.endOfSpeechSensitivity === "END_SENSITIVITY_HIGH" &&
+      h.D().setupExtras().realtimeInputConfig.automaticActivityDetection.prefixPaddingMs === 200 &&
+      h.D().setupExtras().realtimeInputConfig.automaticActivityDetection.silenceDurationMs === 320);
     await h.D().start("console");
     assert("T22b 门限上下界合理（absMin ≥ 0.012 且 maxThreshold ≤ 0.06，绝不锁死双讲人声）",
       h.D().CFG.absMin >= 0.012 && h.D().CFG.maxThreshold <= 0.06);
@@ -785,11 +791,13 @@ const MODEL_TEXT = "为您推荐两个打卡点：第一家是滨海湾花园，
     h.advance(400); // 跨越 hardCutAfterMs (500ms)，但因门已关，绝不能触发 localHardCut 切断外放！
     assert("T22c 瞬态回声绝不触发本地硬切（播报不中断）", h.D().stats().hardCuts === 0 && h.g().activeAudioSources.size > 0);
     h.advance(1600);
-    // 即使 echoFloor 涨到 0.072，双讲人声（被 WebRTC AEC 压低到 rms=0.025）持续 ≥7 帧（280ms）仍必须 100% 破门打断！
+    // 即使 echoFloor 涨到 0.069，maxThreshold=0.042 封顶确保正常音量双讲人声 (rms=0.045) 100% 破门，且低于回声底的残音不会误破门！
     h.F.playPcm(h.pcm(1500));
-    assert("T22d 即使 echoFloor 已升高，低振幅双讲真人语音 (rms=0.025) 持续 7 帧仍 100% 破门打断", (() => {
-      for (let i = 0; i < 7; i++) h.pushFrame(0.025);
-      return h.D().gateOpen === true;
+    assert("T22d echoFloor 涨高后纯残音 (0.025) 被挡住，正常双讲语音 (0.045 > maxThreshold) 仍 100% 破门打断", (() => {
+      for (let i = 0; i < 6; i++) h.pushFrame(0.025);
+      const blockedEcho = h.D().gateOpen === false;
+      for (let i = 0; i < 3; i++) h.pushFrame(0.045);
+      return blockedEcho && h.D().gateOpen === true;
     })());
 
     // 连续 5 轮真人开口打断且 inputTranscription 均晚到 2.0s（复现线上 client #6 真实时序）：第 5 轮仍 100% 秒开门！
@@ -858,13 +866,12 @@ const MODEL_TEXT = "为您推荐两个打卡点：第一家是滨海湾花园，
     assert("T23a 48kHz→16kHz AudioWorklet 盒式抗混叠滤波彻底抑制 16kHz 混叠频率 (rms < 0.001)",
       wOut.length === 1 && wOut[0].rms < 0.001, "rms=" + (wOut[0] && wOut[0].rms));
 
-    // T23b: 复现线上 client #8 “那有粤菜吗？→ 没有玩游戏吧？”根因：
-    // 播报期间用户双讲语音（rms = 0.020~0.024，低于开门前的 echoFloor*2.0 阈值），持续说 28 帧（1.12s）：
-    //   1) 600ms (15 帧) preRoll 必须 100% 补齐句首全部真实语音帧（0 丢头）；
-    //   2) 开门后施密特保持阈值 holdThr + 500ms 本地硬切转直通必须确保后续【0 帧被门控填零】，28 帧语音 100% 完整上行！
+    // T23b: 播报期间用户双讲语音（rms = 0.021~0.025，低于 thr=0.028 但高于 echoFloor*1.45=0.0203），持续说 28 帧（1.12s）：
+    //   1) pendingConfirm 100% 补齐句首全部真实语音帧（0 丢头、0 超发）；
+    //   2) 开门后施密特保持阈值 holdThr + 物理闪避确认硬切 + 无缝交接 quietGateOpen 确保后续【0 帧被门控填零】，28 帧语音 100% 完整上行！
     const hDt = makeHarness();
     await hDt.D().start("console");
-    hDt.D().echoFloor = 0.025; // 高回声底，令 thr = 0.042 > 用户双讲 rms (0.020)
+    hDt.D().echoFloor = 0.014; // thr = 0.028 > 用户双讲 rms (0.021~0.025)，dtFloor = 0.0203 允许真双讲破门
     hDt.set.sceneLock(true);
     hDt.F.playPcm(hDt.pcm(3000));
     const startSent = hDt.D().stats().framesSent;
@@ -873,12 +880,12 @@ const MODEL_TEXT = "为您推荐两个打卡点：第一家是滨海湾花园，
     for (let i = 0; i < 28; i++) {
       hDt.advance(40);
       const gatedBefore = hDt.D().stats().framesGated;
-      hDt.pushFrame(0.020 + (i % 3) * 0.002); // 模拟真实人类说“那有粤菜吗？”的连续双讲包络 (0.020~0.024)
+      hDt.pushFrame(0.021 + (i % 3) * 0.002); // 模拟真实人类说“那有粤菜吗？”的连续双讲包络 (0.021~0.025)
       if (hDt.D().gateOpen) openedOnce = true;
       if (openedOnce && hDt.D().stats().framesGated > gatedBefore) gatedAfterOpen++;
     }
     const realFramesDelivered = hDt.D().stats().framesSent - startSent;
-    assert("T23b 双讲说话期间施密特门控 0 填零断句，且 28 帧语音 100% 完整上行（含句首预卷）",
+    assert("T23b 双讲说话期间施密特门控 0 填零断句，且 28 帧语音 100% 完整上行（含句首 pendingConfirm）",
       openedOnce && gatedAfterOpen === 0 && realFramesDelivered === 28,
       "opened=" + openedOnce + " gatedAfterOpen=" + gatedAfterOpen + " delivered=" + realFramesDelivered + "/28");
 
@@ -904,31 +911,35 @@ const MODEL_TEXT = "为您推荐两个打卡点：第一家是滨海湾花园，
       hRace.calls.userBroadcasts.at(-1) === "那有粤菜吗？",
       "sources=" + hRace.g().activeAudioSources.size + " model=" + hRace.g().currentModelTranscript + " user=" + JSON.stringify(hRace.calls.userBroadcasts));
 
-    // T23d (v123): 静态配置核验：默认大陆普通话音色 (zh-cn-techagent-1 + zh-CN) + 3.1 自动回退 Aoede + 550ms 静音断句 + 12帧净音预卷
-    assert("T23d setup 通过 resolveEffectiveVoice 配置 speechConfig (含 languageCode + prebuiltVoiceConfig) 且 VAD silenceDurationMs ≤ 550ms 且 preRollFrames === 12",
+    // T23d (v125): 静态配置核验：默认大陆普通话音色 (zh-cn-techagent-1 + zh-CN) + 3.1 自动回退 Aoede + 320ms 静音断句 + 2帧预卷
+    assert("T23d setup 通过 resolveEffectiveVoice 配置 speechConfig (含 languageCode + prebuiltVoiceConfig) 且 VAD silenceDurationMs === 320ms 且 preRollFrames === 2",
       /resolveEffectiveVoice\(/.test(appSrc) &&
       /speechConfig:\s*\{\s*languageCode:\s*effVoice\.languageCode\s*,\s*voiceConfig:\s*\{\s*prebuiltVoiceConfig:\s*\{\s*voiceName:\s*effVoice\.voiceName\s*\}\s*\}\s*\}/.test(appSrc) &&
-      hRace.D().CFG.silenceDurationMs <= 550 &&
-      hRace.D().CFG.preRollFrames === 12);
+      hRace.D().CFG.silenceDurationMs === 320 &&
+      hRace.D().CFG.preRollFrames === 2);
 
-    // T24: 根治“在模型说话时打断首词必错（西班牙菜有吗→芝麻油菜有吗）”声学双凶（v109）：
-    //   1) 播报期间开口前 2s 的纯外放帧在 preRoll 中必须被压制 -24dB (0.06x)，绝不把模型自己的外放语音原幅拼进用户句首；
-    //   2) 用户开口第 4 帧（160ms，postDuckSpeech >= 1）立即触发 localHardCut() 彻底切断扬声器（无需再等 500ms），让后续语音在 0 外放干扰下纯净采集！
+    // T24: 物理闪避回声鉴别（v125 P0-1）：
+    //   1) 开门瞬间闪避 -18dB 后，跳过第 1 帧（+40ms CoreAudio 缓冲/混响衰减帧）再计数 postDuckSpeech；
+    //   2) 仅当 openFrames>=2 且 postDuckSpeech>=2（第 6 帧 = 240ms）才触发 localHardCut() 彻底切断扬声器，杜绝大音量女声回声 1 帧自掐！
     const hCut = makeHarness();
     await hCut.D().start("console");
     hCut.set.sceneLock(true);
     hCut.F.playPcm(hCut.pcm(3000));
-    // 先推送 10 帧模型外放残音（rms=0.005，active=false）
+    // 先推送 10 帧模型外放残音（rms=0.005）
     for (let i = 0; i < 10; i++) hCut.pushFrame(0.005);
     assert("T24a 外放残音期间扬声器仍在播且门未开", hCut.g().activeAudioSources.size === 1 && hCut.D().gateOpen === false);
-    // 用户开口说“西班牙菜有吗”：前 3 帧 (120ms) 开门 + 闪避，第 4 帧 (160ms) 确认延续立即 100% 切断扬声器！
+    // 用户开口说“西班牙菜有吗”：前 3 帧 (120ms) 开门 + 闪避
     hCut.pushFrame(0.04);
     hCut.pushFrame(0.04);
     hCut.pushFrame(0.04);
     assert("T24b 第 3 帧 (120ms) 开门并闪避外放", hCut.D().gateOpen === true);
-    hCut.pushFrame(0.035);
-    assert("T24c 第 4 帧 (160ms) postDuckSpeech>=1 立即触发 localHardCut 彻底切断扬声器 (activeAudioSources=0)，无需苦等 500ms",
-      hCut.D().hardCutDone === true && hCut.g().activeAudioSources.size === 0);
+    hCut.pushFrame(0.035); // 第 4 帧 (openFrames=1 CoreAudio 衰减观察帧：不得抢跑硬切)
+    const noPrematureCut = hCut.D().hardCutDone === false && hCut.g().activeAudioSources.size === 1;
+    hCut.pushFrame(0.035); // 第 5 帧 (openFrames=2, postDuckSpeech=1)
+    const stillConfirming = hCut.D().hardCutDone === false;
+    hCut.pushFrame(0.035); // 第 6 帧 (openFrames=3, postDuckSpeech=2 → 物理确认真人双讲，立即硬切！)
+    assert("T24c 跳过首帧衰减后连续确认 postDuckSpeech>=2（第 6 帧 = 240ms）触发 localHardCut 切断扬声器且无第 4 帧抢跑",
+      noPrematureCut && stillConfirming && hCut.D().hardCutDone === true && hCut.g().activeAudioSources.size === 0);
 
     // T25: 根治“额，有法餐吗？/ 额，有中餐吗？漏掉句首‘额，有’”与“普通话腔调怪异”（v110）：
     //   1) 用户说“额（rms 0.012→0.025 跨越 thr）+ 1帧微停顿（0.006）+ 有（0.014）”时，dtRun 绝不因跨越 thr 或 1 帧微停顿而归零，第 4 帧即破门且完整保留“额”字！
@@ -1011,9 +1022,12 @@ const MODEL_TEXT = "为您推荐两个打卡点：第一家是滨海湾花园，
     await hWd.D().start("console");
     await hWd.serverMsg({ serverContent: { inputTranscription: { text: "还有我这中国人, 我来这里就不想吃中餐相关的了。" } } });
     const sentBeforeWd = hWd.ws.sent.length;
-    hWd.advance(2600); // 超过 2.5s 上游仍未返回任何 modelTurn / toolCall
+    hWd.advance(2600); // 2.6s 内绝不误撞搜索慢轮
+    const noEarlyNudge = hWd.D().stats().watchdogNudges === 0;
+    hWd.advance(2000); // 超过 4.5s (4600ms) 上游仍未返回任何 modelTurn / toolCall → 触发 Stage-1 催答
     const nudgedMsg = hWd.ws.sent.slice(sentBeforeWd).find(f => f.clientContent && f.clientContent.turnComplete === true);
-    assert("T28b 上游 2.5s 无响应时看门狗自动补发 turnComplete:true 催答且保持麦克风常开 (micOn=true)",
+    assert("T28b 上游 4.5s 无响应时看门狗自动补发 turnComplete:true 催答且 2.6s 不误撞搜索慢轮 (micOn=true)",
+      noEarlyNudge &&
       !!nudgedMsg &&
       nudgedMsg.clientContent.turns[0].parts[0].text === "还有我这中国人, 我来这里就不想吃中餐相关的了。" &&
       hWd.D().micOn === true &&
@@ -1157,15 +1171,15 @@ const MODEL_TEXT = "为您推荐两个打卡点：第一家是滨海湾花园，
         effG31Aoede.voiceName === "Aoede" && effG31Aoede.languageCode === "cmn-CN" && !effG31Aoede.fallbackFrom,
         JSON.stringify({ effG4Fast, effG4Think, effG31 }));
 
-      assert("T31b index.html 具备三端音色下拉 (#voiceSelect/#mobileVoiceSelect/#astVoiceSelect)、4.0 Thinking Beta 标注与 v123/v98 缓存版本号",
+      assert("T31b index.html 具备三端音色下拉 (#voiceSelect/#mobileVoiceSelect/#astVoiceSelect)、4.0 Thinking Beta 标注与 v125/v98 缓存版本号",
         /id="voiceSelect"/.test(html) &&
         /id="mobileVoiceSelect"/.test(html) &&
         /id="astVoiceSelect"/.test(html) &&
         (html.match(/value="zh-cn-techagent-1" selected/g) || []).length === 3 &&
         (html.match(/Beta/g) || []).length >= 3 &&
         /style\.css\?v=98/.test(html) &&
-        /app\.js\?v=124/.test(html) &&
-        /duplex\.js\?v=123/.test(html) &&
+        /app\.js\?v=125/.test(html) &&
+        /duplex\.js\?v=125/.test(html) &&
         /function switchVoice\(newVoiceId\) \{[\s\S]*?reconnectFresh\(false\);/.test(appSrc));
 
       // T31c: toolCall 同步并发锁（在 await ASR 期间到达的 1ms 工具子轮 turnComplete 绝不误关路线卡片）
@@ -1315,6 +1329,242 @@ const MODEL_TEXT = "为您推荐两个打卡点：第一家是滨海湾花园，
         /if \(sc\.groundingMetadata && !\(typeof lateAudioGate !== "undefined" && lateAudioGate && lateAudioGate\.active/.test(appSrc) &&
         /haversineMeters\(currentCity\.coords, resolvedDestTarget\)/.test(prepBody) &&
         /firstDist > 6000/.test(prepBody));
+    }
+
+    // ---------------- T32 (v125): 多轮语音打断根治回归 (P0-1 ~ P0-5) ----------------
+    {
+      // T32a (P0-1): 高响度 zh-cn-techagent-1 持续回声 (0.015~0.025) 物理闪避鉴别零硬切、echoFloor 单调学准不倒扣、start 复位 strict、回环失败不锁死 sinkEscalated
+      const hEcho = makeHarness();
+      await hEcho.D().start("console");
+      hEcho.set.sceneLock(true);
+      hEcho.F.playPcm(hEcho.pcm(6000));
+      // 模拟扬声器持续输出 0.022 回声；一旦主增益被 duck 到 0.12x，延迟 1 帧 CoreAudio 缓冲后回声跌至 0.003
+      let prevDucked = false;
+      for (let i = 0; i < 60; i++) {
+        hEcho.advance(40);
+        const duckedNow = hEcho.g().masterGain.gain.target < 0.5;
+        const echoRms = prevDucked ? 0.003 : 0.022;
+        prevDucked = duckedNow;
+        hEcho.pushFrame(echoRms);
+      }
+      const opensAfterLearn = hEcho.D().stats().gateOpens;
+      // 学准回声底后，再推 50 帧 0.022 纯回声，绝不能再误开 1 次门或硬切！
+      for (let i = 0; i < 50; i++) {
+        hEcho.advance(40);
+        hEcho.pushFrame(0.022);
+      }
+      assert("T32a 高响度女声回声 (0.022) 物理闪避零误硬切、echoFloor 抬升至 ≥0.022 且学准后 50 帧 0 误开门",
+        hEcho.D().stats().hardCuts === 0 &&
+        hEcho.g().activeAudioSources.size > 0 &&
+        hEcho.D().echoFloor >= 0.022 &&
+        hEcho.D().stats().gateOpens === opensAfterLearn &&
+        hEcho.g().masterGain.gain.target === 1,
+        `hc=${hEcho.D().stats().hardCuts} ef=${hEcho.D().echoFloor.toFixed(4)} opens=${opensAfterLearn}->${hEcho.D().stats().gateOpens} gain=${hEcho.g().masterGain.gain.target}`);
+
+      // 模拟扬声器前 2 帧峰值 0.032、第 3 帧 0.015 触发开门后衰减 → openPeak 必须捕获 pendingConfirm 峰值 0.032，学准 echoFloor >= 0.032*1.15
+      const hPeak = makeHarness();
+      await hPeak.D().start("console");
+      hPeak.set.sceneLock(true);
+      hPeak.F.playPcm(hPeak.pcm(3000));
+      hPeak.pushFrame(0.032);
+      hPeak.pushFrame(0.032);
+      hPeak.pushFrame(0.015);
+      for (let i = 0; i < 5; i++) { hPeak.advance(40); hPeak.pushFrame(0.003); }
+      assert("T32a openGate 捕获 pendingConfirm 前 2 帧峰值 (0.032) 并学准 echoFloor ≥ 0.032×1.15",
+        hPeak.D().openPeak >= 0.032 - 1e-9 && hPeak.D().echoFloor >= 0.032 * 1.15 - 1e-9 && hPeak.D().stats().hardCuts === 0,
+        `openPeak=${hPeak.D().openPeak} ef=${hPeak.D().echoFloor.toFixed(4)}`);
+      // start() 复位 strict，且无 RTCPeerConnection 时回环失败绝不锁死 sinkEscalated=true，且第 2 次回声直接静音不死循环
+      hEcho.D().setStrict(true);
+      hEcho.D().stop(true);
+      await hEcho.D().start("console");
+      assert("T32a 重新 start() 自动复位 strict=false（设备支持 AEC 时不永久锁死语音打断）", hEcho.D().strict === false);
+      const hNoRtc = makeHarness();
+      await hNoRtc.D().start("console");
+      hNoRtc.set.sceneLock(true);
+      await hNoRtc.serverMsg({ serverContent: { outputTranscription: { text: MODEL_TEXT }, modelTurn: { parts: [{ inlineData: { data: hNoRtc.pcm(300) } }] } } });
+      hNoRtc.pushFrame(0.003);
+      await hNoRtc.serverMsg({ serverContent: { inputTranscription: { text: "第一家是滨海湾花园，评分4.7" } } });
+      for (let i = 0; i < 4; i++) await new Promise(r => setImmediate(r));
+      const failedSinkHonest = hNoRtc.D().sinkTried === true && hNoRtc.D().sinkEscalated === false;
+      await hNoRtc.serverMsg({ serverContent: { turnComplete: true } });
+      hNoRtc.advance(1000);
+      hNoRtc.set.sceneLock(true);
+      await hNoRtc.serverMsg({ serverContent: { outputTranscription: { text: MODEL_TEXT }, modelTurn: { parts: [{ inlineData: { data: hNoRtc.pcm(300) } }] } } });
+      hNoRtc.pushFrame(0.003);
+      await hNoRtc.serverMsg({ serverContent: { inputTranscription: { text: "第一家是滨海湾花园，评分4.7" } } });
+      assert("T32a setAudioSinkMode('loopback') 异步失败时不假阳性锁死 sinkEscalated=true，且第 2 次回声直接升级静音",
+        failedSinkHonest && hNoRtc.D().stats().mutedEchoTurns === 1 && hNoRtc.g().lateAudioGate.active === true,
+        `honest=${failedSinkHonest} muted=${hNoRtc.D().stats().mutedEchoTurns}`);
+
+      // T32b (P0-2): 连续 10 轮多轮打断严格 25.00 fps 零超发（framesOversent === 0, silenceDebt === 0）+ 播报期 preRoll 0.06x 衰减
+      const hFps = makeHarness();
+      await hFps.D().start("console");
+      let maxDebtSeen = 0;
+      let preRollAttenuatedOk = false;
+      let totalTicks = 0;
+      for (let turn = 0; turn < 10; turn++) {
+        hFps.set.sceneLock(true);
+        hFps.F.playPcm(hFps.pcm(3000));
+        for (let i = 0; i < 15; i++) { hFps.advance(40); hFps.pushFrame(0.004); totalTicks++; }
+        const beforeOpen = hFps.audioFrames().length;
+        for (let i = 0; i < 3; i++) { hFps.advance(40); hFps.pushFrame(0.05); totalTicks++; }
+        if (turn === 0) {
+          const burst = hFps.audioFrames().slice(beforeOpen);
+          const preSample = Buffer.from(burst[0], "base64").readInt16LE(0);
+          const confSample = Buffer.from(burst[2], "base64").readInt16LE(0);
+          // preRoll (rms=0.004 fill=1 → Int16=257) 经 0.06x 衰减至 ~15；pendingConfirm (rms=0.05 fill=7 → Int16=1799) 保持 1.0x 原幅
+          preRollAttenuatedOk = burst.length === 5 && preSample < 40 && confSample === 1799;
+        }
+        if (hFps.D().stats().silenceDebt > maxDebtSeen) maxDebtSeen = hFps.D().stats().silenceDebt;
+        for (let i = 0; i < 8; i++) { hFps.advance(40); hFps.pushFrame(0.045); totalTicks++; }
+        await hFps.serverMsg({ serverContent: { interrupted: true } });
+        for (let i = 0; i < 12; i++) { hFps.advance(40); hFps.pushFrame(0.004); totalTicks++; } // 480ms quietHangover
+        for (let i = 0; i < 30; i++) { hFps.advance(40); hFps.pushFrame(0.003); totalTicks++; } // 1.2s 纯静音偿还帧债
+        await hFps.serverMsg({ serverContent: { turnComplete: true } });
+      }
+      const fpsStats = hFps.D().stats();
+      assert("T32b 连续 10 轮打断（680 帧）严格 25.00 fps 零超发（framesOversent=0, silenceDebt=0, maxDebt≤4）且播报期 preRoll 0.06x 衰减",
+        hFps.audioFrames().length === totalTicks &&
+        fpsStats.framesOversent === 0 &&
+        fpsStats.silenceDebt === 0 &&
+        maxDebtSeen <= 4 &&
+        preRollAttenuatedOk,
+        `sent=${hFps.audioFrames().length}/${totalTicks} oversent=${fpsStats.framesOversent} debt=${fpsStats.silenceDebt} maxDebt=${maxDebtSeen} atten=${preRollAttenuatedOk}`);
+
+      // T32c (P0-3): localHardCut 后 150ms speakerBusy 翻转无缝交接 gateOpen→quietGateOpen + 杜绝 dGO=2/HC=+2 + 轻声不污染 noiseFloor
+      const hHand = makeHarness();
+      await hHand.D().start("console");
+      hHand.set.sceneLock(true);
+      hHand.F.playPcm(hHand.pcm(3000));
+      for (let i = 0; i < 6; i++) { hHand.advance(40); hHand.pushFrame(0.045); } // 3 帧开门 + 3 帧物理确认触发 localHardCut
+      assert("T32c 前置：已触发 1 次开门与 1 次 localHardCut",
+        hHand.D().stats().gateOpens === 1 && hHand.D().stats().hardCuts === 1 && hHand.D().gateOpen === true);
+      // 推进 160ms (> speakerTailSec 150ms) 使 speakerBusy() 翻转 false，用户在句中转为轻声 0.014 继续说 8 帧
+      hHand.advance(160);
+      assert("T32c 前置：hardCut 后 160ms speakerBusy 翻转 false", hHand.D().speakerBusy() === false);
+      const gatedBeforeHandoff = hHand.D().stats().framesGated;
+      for (let i = 0; i < 8; i++) { hHand.advance(40); hHand.pushFrame(0.014); }
+      assert("T32c busy→!busy 无缝交接 quietGateOpen=true、句中 0 填零且主音量立即复位为 1.0",
+        hHand.D().quietGateOpen === true &&
+        hHand.D().stats().framesGated === gatedBeforeHandoff &&
+        hHand.g().masterGain.gain.target === 1);
+      // 紧接着偶发尾包短暂置 busy=true（<1200ms 且用户仍在说），绝不能二次开闸或二次硬切 (dGO=2, HC=+2)
+      hHand.F.clearLateAudioGate("interrupted");
+      hHand.F.playPcm(hHand.pcm(200));
+      for (let i = 0; i < 5; i++) { hHand.advance(40); hHand.pushFrame(0.045); }
+      assert("T32c 刚打断完残留尾包短暂置 busy=true 时直接延续门开态，零二次开闸/零二次硬切 (gateOpens=1, hardCuts=1)",
+        hHand.D().stats().gateOpens === 1 && hHand.D().stats().hardCuts === 1 && hHand.D().gateOpen === true,
+        `go=${hHand.D().stats().gateOpens} hc=${hHand.D().stats().hardCuts}`);
+      // 第 2 轮模型在 quietHangover (480ms) 内快速开播（turnReplyStarted=true, busy=true）且用户已停口 → 必须清零 quietGateOpen 且绝不误置 gateOpen=true / hardCutDone=true！
+      const hR2 = makeHarness();
+      await hR2.D().start("console");
+      hR2.set.sceneLock(true);
+      hR2.F.playPcm(hR2.pcm(2000));
+      for (let i = 0; i < 6; i++) { hR2.advance(40); hR2.pushFrame(0.05); } // R1 打断 + localHardCut
+      await hR2.serverMsg({ serverContent: { interrupted: true } });
+      await hR2.serverMsg({ serverContent: { inputTranscription: { text: "去第一家" } } });
+      hR2.advance(160);
+      hR2.pushFrame(0.004); // 进入 quietHangover (quietGateOpen=true, 用户已停口)
+      // 仅过 200ms (<480ms hangover 且 <1200ms lastCutOrInterruptTs)，R2 模型立即开播！
+      hR2.advance(200);
+      await hR2.serverMsg({ serverContent: { outputTranscription: { text: "好的，为您规划路线。" }, modelTurn: { parts: [{ inlineData: { data: hR2.pcm(2000) } }] } } });
+      hR2.pushFrame(0.008); // R2 自身回声
+      assert("T32c 第 2 轮模型在 quietHangover 内快速开播（turnReplyStarted=true）时自动清 quietGateOpen、绝不误开 gateOpen/hardCutDone 自打断",
+        hR2.D().quietGateOpen === false && hR2.D().gateOpen === false && hR2.D().hardCutDone === false,
+        `qOpen=${hR2.D().quietGateOpen} gOpen=${hR2.D().gateOpen} hcDone=${hR2.D().hardCutDone}`);
+      // 静默期被 qOpenThr 拦截的轻声 (0.011) 绝不污染 noiseFloor
+      const hNf = makeHarness();
+      await hNf.D().start("console");
+      for (let i = 0; i < 30; i++) { hNf.advance(40); hNf.pushFrame(0.011); }
+      assert("T32c 静默期 0.011 轻声被门限挡下时不污染 noiseFloor (<0.005)",
+        hNf.D().noiseFloor < 0.005, "noiseFloor=" + hNf.D().noiseFloor.toFixed(5));
+
+      // T32d (P0-4): 零 ASR 上游 VAD 僵死自愈——用户发过 ≥5 帧语音并关门静默满 4s 仍 0 服务端响应，补发 1 次 audioStreamEnd 且不断麦
+      const hVad = makeHarness();
+      await hVad.D().start("console");
+      for (let i = 0; i < 10; i++) { hVad.advance(40); hVad.pushFrame(0.05); } // 10 帧语音
+      for (let i = 0; i < 12; i++) { hVad.advance(40); hVad.pushFrame(0.003); } // 关门 (第 12 帧关门置 lastSpeechEndTs)
+      for (let i = 0; i < 5; i++) { hVad.advance(40); hVad.pushFrame(0.003); }
+      hVad.advance(3500);
+      const beforeFlush = hVad.D().stats().vadFlushes === 0 && !hVad.sentEnd();
+      hVad.advance(600); // 满 4.1s (>4.0s)
+      const flushedOnce = hVad.D().stats().vadFlushes === 1 && hVad.sentEnd() && hVad.D().micOn === true;
+      const endCount1 = hVad.ws.sent.filter(f => f.realtimeInput && f.realtimeInput.audioStreamEnd).length;
+      hVad.advance(5000);
+      const endCount2 = hVad.ws.sent.filter(f => f.realtimeInput && f.realtimeInput.audioStreamEnd).length;
+      assert("T32d 零 ASR 静默满 4s 自动发 1 次 audioStreamEnd 重置上游 VAD 窗口、不断麦且不重复刷屏",
+        beforeFlush && flushedOnce && endCount1 === 1 && endCount2 === 1,
+        `before=${beforeFlush} flushed=${flushedOnce} ends=${endCount1}/${endCount2}`);
+      // 第 2 轮回归（第 1 轮已结束但 D.turnAsr 仍保留上轮文本）：第 2 轮发 ≥5 帧真声后静默 4s 仍必须触发 vadFlushes；而 2 帧敲击声 + 12 帧静音 hangover 绝不误触发！
+      const hVad2 = makeHarness();
+      await hVad2.D().start("console");
+      await hVad2.serverMsg({ serverContent: { inputTranscription: { text: "第一轮提问" } } });
+      await hVad2.serverMsg({ serverContent: { outputTranscription: { text: "第一轮回复" }, modelTurn: { parts: [{ inlineData: { data: hVad2.pcm(200) } }] } } });
+      await hVad2.serverMsg({ serverContent: { turnComplete: true } });
+      hVad2.finishPlayback(); hVad2.advance(500);
+      // 仅 2 帧短敲击声 + 12 帧静默 hangover → 不计入 5 帧活跃人声，5s 后 0 误触发
+      for (let i = 0; i < 3; i++) { hVad2.advance(40); hVad2.pushFrame(0.003); }
+      for (let i = 0; i < 2; i++) { hVad2.advance(40); hVad2.pushFrame(0.04); }
+      for (let i = 0; i < 14; i++) { hVad2.advance(40); hVad2.pushFrame(0.003); }
+      hVad2.advance(5000);
+      const clickNoFlush = hVad2.D().stats().vadFlushes === 0;
+      // 第 2 轮真实说话 8 帧后关门静默 4.1s → 即使 D.turnAsr 仍留着“第一轮提问”，仍必发 audioStreamEnd！
+      for (let i = 0; i < 8; i++) { hVad2.advance(40); hVad2.pushFrame(0.05); }
+      for (let i = 0; i < 15; i++) { hVad2.advance(40); hVad2.pushFrame(0.003); }
+      hVad2.advance(4100);
+      assert("T32d 第 2 轮（D.turnAsr 保留上轮文本）零 ASR 僵死仍 100% 触发 audioStreamEnd 自愈，且 2 帧敲击+hangover 不误触发",
+        clickNoFlush && hVad2.D().stats().vadFlushes === 1 && hVad2.D().micOn === true,
+        `clickNoFlush=${clickNoFlush} flushes=${hVad2.D().stats().vadFlushes}`);
+      // armLateAudioGate 重置 dropped=0：先由 localHardCut 丢过 1 帧，再升级 echo_turn 静音门时，旧轮 turnComplete 绝不提前解除静音门
+      const hGateReset = makeHarness();
+      await hGateReset.D().start("console");
+      hGateReset.set.sceneLock(true);
+      hGateReset.F.armLateAudioGate("voice_gate_sustained", false);
+      hGateReset.F.playPcm(hGateReset.pcm(100)); // dropped=1
+      hGateReset.F.armLateAudioGate("echo_turn", true);
+      const droppedResetOk = hGateReset.g().lateAudioGate.dropped === 0;
+      await hGateReset.serverMsg({ serverContent: { turnComplete: true } });
+      assert("T32d armLateAudioGate 重置 dropped=0，防止旧轮 turnComplete 误解回声静音门",
+        droppedResetOk && hGateReset.g().lateAudioGate.active === true);
+
+      // T32e (P0-5): inputTranscription 早于 interrupted 到达的轮次边界隔离 + lateAudioGate 同步守卫旧轮字幕
+      const hOrd = makeHarness();
+      await hOrd.D().start("console");
+      await hOrd.serverMsg({ serverContent: { inputTranscription: { text: "附近有什么中餐" } } });
+      await hOrd.serverMsg({ serverContent: { outputTranscription: { text: "为您推荐翡翠金阁和御宝轩。" }, modelTurn: { parts: [{ inlineData: { data: hOrd.pcm(2000) } }] } } });
+      hOrd.advance(1000);
+      // 用户播报中途打断触发 localHardCut（布置 lateAudioGate）
+      for (let i = 0; i < 6; i++) { hOrd.advance(40); hOrd.pushFrame(0.05); }
+      assert("T32e 前置：localHardCut 已布置 lateAudioGate", hOrd.g().lateAudioGate.active === true);
+      // 硬切后仍在管道里的上一轮旧字幕到达 → 必须被 lateAudioGate 拦截，不继续刷屏
+      await hOrd.serverMsg({ serverContent: { outputTranscription: { text: "旧轮迟到字幕不应上屏" }, modelTurn: { parts: [{ text: "旧轮文本块不应上屏" }] } } });
+      const blockedLateText = !hOrd.g().currentModelTranscript.includes("旧轮迟到字幕") && !hOrd.g().currentModelTranscript.includes("旧轮文本块");
+      // 第 2 轮 inputTranscription 早于第 1 轮 sc.interrupted 到达！
+      await hOrd.serverMsg({ serverContent: { inputTranscription: { text: "再介绍另一家" } } });
+      hOrd.advance(50);
+      await hOrd.serverMsg({ serverContent: { interrupted: true } }); // 属于第 1 轮的迟到 interrupted
+      const stillOpen = hOrd.D().voiceTurnOpen === true;
+      await hOrd.serverMsg({ serverContent: { inputTranscription: { text: "吧" } } });
+      hOrd.advance(300);
+      assert("T32e lateAudioGate 拦截旧字幕，且早于 interrupted 到达的第 2 轮 ASR 独立切轮、不与第 1 轮拼接、不被迟到 interrupted 误关",
+        blockedLateText && stillOpen &&
+        hOrd.D().turnAsr === "再介绍另一家吧" &&
+        hOrd.calls.userBroadcasts.at(-1) === "再介绍另一家吧" &&
+        hOrd.ctx.__newUserTurnSinceNavTool === true,
+        `blocked=${blockedLateText} stillOpen=${stillOpen} asr=${hOrd.D().turnAsr} ub=${hOrd.calls.userBroadcasts.at(-1)}`);
+
+      // T32f (P0-5 / c#966): 模型口播“那咱们就去莆田，”后发 start_navigation → already_spoken=true 且省略 spoken_confirmation_hint
+      const hC966 = makeHarness();
+      await hC966.D().start("console");
+      await hC966.serverMsg({ serverContent: { inputTranscription: { text: "去第一家" } } });
+      await hC966.serverMsg({ serverContent: { outputTranscription: { text: "那咱们就去莆田，" }, modelTurn: { parts: [{ inlineData: { data: hC966.pcm(250) } }] } } });
+      const sentBefore966 = hC966.ws.sent.length;
+      await hC966.serverMsg({ toolCall: { functionCalls: [{ id: "tc_c966", name: "start_navigation", args: { destination: "莆田", travel_mode: "WALKING" } }] } });
+      const resp966 = hC966.ws.sent.slice(sentBefore966).find(f => f.toolResponse);
+      const fn966 = resp966 && resp966.toolResponse.functionResponses[0];
+      assert("T32f c#966 口播‘那咱们就去莆田，’触发 start_navigation → already_spoken=true、省略 spoken_confirmation_hint 且无 scheduling",
+        Boolean(fn966 && !fn966.scheduling && fn966.response && fn966.response.result && fn966.response.result.already_spoken === true && !fn966.response.result.spoken_confirmation_hint),
+        JSON.stringify(fn966));
     }
   }
 

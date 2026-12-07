@@ -435,6 +435,15 @@ def classify_upstream_close(code, reason):
     return "other"
 
 
+def eval_audio_fps(n_audio: int, dt: float):
+    """v125: 计算全双工 16k PCM 上行段实际帧率（标称 25.00 fps），超发时触发 WARNING。"""
+    if n_audio <= 0 or dt <= 0.0:
+        return 0.0, "INFO"
+    fps = n_audio / dt
+    level = "WARNING" if (dt >= 10.0 and fps > 26.0) else "INFO"
+    return fps, level
+
+
 async def ws_proxy(request):
     """浏览器 <-> 本服务 <-> Google Live API 的双向透传（长连接全双工版 + 全链路本地事件记录）。"""
     if not hasattr(ws_proxy, "n"):
@@ -485,10 +494,11 @@ async def ws_proxy(request):
     last_up = time.monotonic()
     n_up = 0
     n_audio = 0          # 全双工上行 PCM 帧计数（25 帧/秒，不记录内容）
+    audio_seg_start = None   # v125: 本段全双工麦克风起始时间（monotonic），用于 actual_fps 漂移监测
     upstream_close = {"code": None, "reason": ""}   # v121: 上游关闭码/原因（配额 429 / 容量 / goAway 续接）必须可观测、可透传
 
     async def c2u():
-        nonlocal last_up, n_up, n_audio
+        nonlocal last_up, n_up, n_audio, audio_seg_start
         async for msg in client:
             last_up = time.monotonic()
             n_up += 1
@@ -511,15 +521,33 @@ async def ws_proxy(request):
                             n_audio += 1
                             analytics.session_bump(cid, "audio_frames")
                             if n_audio == 1:
+                                audio_seg_start = last_up
                                 log_event("VOICE", "全双工麦克风开始上行 16k PCM 音频流", client_id=cid)
                             elif n_audio % 1500 == 0:
-                                log_event("VOICE", f"全双工音频流持续中，累计 {n_audio} 帧 (~{n_audio // 25}s)", client_id=cid)
+                                dt = (last_up - audio_seg_start) if audio_seg_start is not None else 0.0
+                                actual_fps, fps_lvl = eval_audio_fps(n_audio, dt)
+                                log_event(
+                                    "VOICE",
+                                    f"全双工音频流持续中，累计 {n_audio} 帧 (~{n_audio // 25}s, dt={dt:.2f}s, actual_fps={actual_fps:.2f})",
+                                    level=fps_lvl,
+                                    client_id=cid,
+                                    extra={"audio_frames": n_audio, "dt_s": round(dt, 3), "actual_fps": round(actual_fps, 2)},
+                                )
                         if "text" in ri and ri["text"]:
                             log_user_msg(cid, ri["text"], source="client_realtime_text")
                             analytics.session_bump(cid, "user_turns")
                         if ri.get("audioStreamEnd"):
-                            log_event("VOICE", f"客户端关闭麦克风 (audioStreamEnd)，本段共 {n_audio} 帧", client_id=cid)
+                            dt = (last_up - audio_seg_start) if (audio_seg_start is not None and n_audio > 0) else 0.0
+                            actual_fps, fps_lvl = eval_audio_fps(n_audio, dt)
+                            log_event(
+                                "VOICE",
+                                f"客户端关闭麦克风 (audioStreamEnd)，本段共 {n_audio} 帧 (dt={dt:.2f}s, actual_fps={actual_fps:.2f})",
+                                level=fps_lvl,
+                                client_id=cid,
+                                extra={"audio_frames": n_audio, "dt_s": round(dt, 3), "actual_fps": round(actual_fps, 2)},
+                            )
                             n_audio = 0
+                            audio_seg_start = None
                         if "activityStart" in ri:
                             log_event("VOICE", "客户端手动标记活动开始 (activityStart)", client_id=cid)
                     elif "toolResponse" in parsed:

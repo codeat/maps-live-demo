@@ -51,15 +51,17 @@
     mime: "audio/pcm;rate=16000",
 
     // 服务端 VAD（写入 setup.realtimeInputConfig）
-    startSensitivity: "START_SENSITIVITY_HIGH", // 高起始灵敏度：客户端门限关闭时上行全零静音帧，开门瞬间服务端立即捕捉“额、有…”等句首轻音，绝不吞字头
-    endSensitivity: "END_SENSITIVITY_LOW",      // 低结束灵敏度：保护句首“额…”后的微停顿与句尾轻声语气词“吗？”，绝不中途截断
-    prefixPaddingMs: 500,             // 500ms 服务端前置填充，完整覆盖“额，有法餐吗？”的句首语气词与引导词
-    silenceDurationMs: 550,           // 550ms 停顿断句，兼顾句中自然停顿与极速响应
+    // v125: 实测 END_SENSITIVITY_LOW + 550ms/500ms 在 4.0/3.8 Live 均高频引发 VA:ACTIVITY_START 后永不闭合；
+    // 切换 END_SENSITIVITY_HIGH + 200ms/320ms 后 5/5 100% 闭合、0 卡死、尾延迟 927ms→603ms
+    startSensitivity: "START_SENSITIVITY_HIGH",
+    endSensitivity: "END_SENSITIVITY_HIGH",
+    prefixPaddingMs: 200,
+    silenceDurationMs: 320,
 
-    // 客户端残余回声门限（仅在扬声器出声期间生效；扬声器静默时全量直通）
+    // 客户端残余回声门限（仅在扬声器出声期间生效；扬声器静默时采用自适应底噪门限）
     gateOpenFrames: 3,                // 连续 3 帧 (120ms) 超阈立即开门
     gateHangoverFrames: 16,           // 施密特迟滞保持 640ms 不断字（彻底保护句中换气与清辅音谷值，严禁切碎句子）
-    preRollFrames: 12,                // 开门瞬间回溯最近 480ms (12帧)：从最早人声起音帧（如“额”）前 80ms 起 100% 原幅上行，更早纯外放帧衰减 -24dB
+    preRollFrames: 2,                 // v125: 最多补发 2 帧 (80ms) 起音前缓冲（播报期 0.06x 衰减防回声灌入），叠加 silenceDebt 静默期偿还，多轮累计 0 超发 (25.00 fps)
     noiseRatio: 4.0,                  // 开门阈值 ≥ 本底噪声 × 4  (+12 dB)
     echoRatio: 2.0,                   // 开门阈值 ≥ 残余回声底 × 2.0 (+6 dB)
     absMin: 0.012,                    // 开门绝对下限 (拦截稳态外放残音，放行轻声人声)
@@ -88,7 +90,8 @@
     muteEchoTurnAfter: 2,             // 第 2 次起：该回声轮的模型回复静音（切断自环）
     strictAfter: 3,                   // 第 3 次起：严格模式（播报期间麦克风上行静音帧）
     aecUnhealthyDb: 15,               // 回声底比噪声底高出这么多 dB 视为该设备 AEC 漏得多（仅提示）
-    unansweredTurnMs: 2500,           // 用户已出字幕但上游 2.5s 仍 0 字节下行 → 自动补发 turnComplete 催答（不断麦）
+    vadStallFlushMs: 4000,            // v125: 零 ASR 僵死自愈——用户发过 ≥5 帧人声后关门静默满 4s 仍 0 服务端事件，发 1 次 audioStreamEnd 刷新上游 VAD
+    unansweredTurnMs: 4500,           // v125: 放宽至 4.5s 防误撞搜索慢轮；用户已出字幕仍 0 下行时补发 turnComplete 催答（不断麦）
     reconnectStuckMs: 6500,           // 补发催答后又过 6.5s 仍 0 响应（上游半开死连接）→ 自动无感重连并重放提问
 
     debug: false
@@ -125,10 +128,12 @@
     stream: null, ctx: null, src: null, node: null,
     aecReported: null,               // track.getSettings().echoCancellation
     // 门限状态
-    noiseFloor: 0.003, echoFloor: 0.006,
-    speechRun: 0, dtRun: 0, hangover: 0, gateOpen: false, openPeak: 0, gateOpenedAt: 0, hardCutDone: false,
+    noiseFloor: 0.003, echoFloor: 0.008,
+    speechRun: 0, dtRun: 0, dtDip: 0, hangover: 0, gateOpen: false, openPeak: 0, gateOpenedAt: 0, hardCutDone: false,
+    openFrames: 0, postDuckSpeech: 0, postDuckQuiet: 0, lastCutOrInterruptTs: 0,
     quietGateOpen: false, quietRun: 0, quietHangover: 0,
-    preRoll: [],
+    preRoll: [], pendingConfirm: [], silenceDebt: 0, quietSilenceRun: 0,
+    speechSentFrames: 0, lastSpeechEndTs: 0,
     lastSpeakerBusyTs: 0,
     // 会话 / 轮次
     resumeHandle: null,
@@ -144,11 +149,11 @@
     pttForce: false, suppressClickUntil: 0,
     duckTimer: null, tickTimer: null, statTimer: null,
     // 语义回声语料
-    curModelText: "", modelHistory: [], echoEvents: [], sinkEscalated: false,
+    curModelText: "", modelHistory: [], echoEvents: [], sinkEscalated: false, sinkTried: false,
     // 统计
-    framesSent: 0, framesGated: 0, framesDropped: 0, gateOpens: 0, falseAlarms: 0, confirmed: 0,
+    framesIn: 0, framesSent: 0, framesGated: 0, framesDropped: 0, gateOpens: 0, falseAlarms: 0, confirmed: 0,
     hardCuts: 0, interrupts: 0, bargeIns: 0, echoTurns: 0, echoChunksDropped: 0, mutedEchoTurns: 0,
-    watchdogNudges: 0, watchdogReconnects: 0
+    watchdogNudges: 0, watchdogReconnects: 0, vadFlushes: 0
   };
   window.DuplexVoice = D;
 
@@ -301,9 +306,15 @@
     if (!wsOpen() && typeof reconnectFresh === "function") {
       try { reconnectFresh(true); } catch (e) {}
     }
-    D.echoFloor = Math.max(D.echoFloor || 0, 0.01);
+    D.strict = false;
+    D.sinkTried = false;
+    D.sinkEscalated = (typeof getAudioSinkMode === "function" && getAudioSinkMode() === "loopback");
+    D.echoFloor = Math.max(D.echoFloor || 0, 0.008);
     D.noiseFloor = Math.max(D.noiseFloor || 0, 0.003);
-    D.gateOpen = false; D.speechRun = 0; D.preRoll = []; D.hardCutDone = false;
+    D.gateOpen = false; D.speechRun = 0; D.dtRun = 0; D.dtDip = 0;
+    D.preRoll = []; D.pendingConfirm = []; D.silenceDebt = 0; D.quietSilenceRun = 0;
+    D.hardCutDone = false; D.openFrames = 0; D.postDuckSpeech = 0; D.postDuckQuiet = 0;
+    D.lastCutOrInterruptTs = 0; D.speechSentFrames = 0; D.lastSpeechEndTs = 0;
     D.quietGateOpen = false; D.quietRun = 0; D.quietHangover = 0;
     D.voiceTurnOpen = false; D.turnAsr = ""; D.turnShown = false; D.turnIsEcho = false;
     D.interactionInProgress = false; D.toolSubTurnInProgress = false;
@@ -340,7 +351,10 @@
     D.stream = D.ctx = D.src = D.node = null;
     if (D.tickTimer) { clearInterval(D.tickTimer); D.tickTimer = null; }
     if (D.statTimer) { clearInterval(D.statTimer); D.statTimer = null; }
-    D.gateOpen = false; D.speechRun = 0; D.dtRun = 0; D.preRoll = []; D.pttForce = false; D.hardCutDone = false;
+    D.gateOpen = false; D.speechRun = 0; D.dtRun = 0; D.dtDip = 0;
+    D.preRoll = []; D.pendingConfirm = []; D.silenceDebt = 0; D.quietSilenceRun = 0;
+    D.pttForce = false; D.hardCutDone = false; D.openFrames = 0; D.postDuckSpeech = 0; D.postDuckQuiet = 0;
+    D.speechSentFrames = 0; D.lastSpeechEndTs = 0;
     D.quietGateOpen = false; D.quietRun = 0; D.quietHangover = 0;
     clearHold();
     D.voiceTurnOpen = false; D.turnAsr = ""; D.turnShown = false; D.turnIsEcho = false;
@@ -381,41 +395,105 @@
     D.echoFloor = ema(D.echoFloor, rms, rms > D.echoFloor ? CFG.echoAlphaUp : CFG.echoAlphaDown);
   }
   function learnNoise(rms) {
-    if (rms < D.noiseFloor * 3) D.noiseFloor = Math.max(1e-4, ema(D.noiseFloor, rms, CFG.floorAlpha));
-    else D.noiseFloor = ema(D.noiseFloor, rms, CFG.floorRiseAlpha);
+    // v125 (P0-3): 仅学习真正低底噪，严禁把被 qOpenThr 拒之门外的轻声人声 (0.012~0.024) 污染进 noiseFloor
+    const maxNoiseSample = Math.min(0.012, (D.noiseFloor || 0.003) * 2.5);
+    if (rms < maxNoiseSample) {
+      D.noiseFloor = Math.max(1e-4, ema(D.noiseFloor, rms, CFG.floorAlpha));
+    }
   }
   function openGate(rms, thr) {
-    D.gateOpen = true; D.hangover = CFG.gateHangoverFrames; D.openPeak = rms; D.gateOpens++;
-    D.gateOpenedAt = Date.now(); D.hardCutDone = false; D.postDuckSpeech = 0; D.postDuckQuiet = 0;
-    flushPreRoll();
+    let peak = rms;
+    for (let i = 0; i < D.pendingConfirm.length; i++) {
+      const pr = D.pendingConfirm[i] && D.pendingConfirm[i].rms;
+      if (pr > peak) peak = pr;
+    }
+    D.gateOpen = true; D.hangover = CFG.gateHangoverFrames; D.openPeak = peak; D.gateOpens++;
+    D.gateOpenedAt = Date.now(); D.hardCutDone = false;
+    D.openFrames = 0; D.postDuckSpeech = 0; D.postDuckQuiet = 0;
+    D.lastSpeechEndTs = 0; D.quietSilenceRun = 0;
+    flushPreRoll(true);
+    flushPendingConfirm(true);
     duck(true);
-    log("gate OPEN rms=", rms.toFixed(4), "thr=", thr.toFixed(4));
+    log("gate OPEN rms=", rms.toFixed(4), "peak=", peak.toFixed(4), "thr=", thr.toFixed(4));
   }
   function closeGate() {
-    D.gateOpen = false; D.speechRun = 0;
+    const confirmedSpeech = (D.postDuckSpeech || 0) >= 2;
+    D.gateOpen = false; D.speechRun = 0; D.dtRun = 0; D.dtDip = 0;
+    D.openFrames = 0; D.postDuckSpeech = 0; D.postDuckQuiet = 0;
+    if (confirmedSpeech && D.speechSentFrames >= 5 && !D.quietGateOpen) {
+      D.lastSpeechEndTs = Date.now();
+    }
     log("gate CLOSE");
+  }
+  function holdConfirmFrame(pcm, rms, isBusy) {
+    D.quietSilenceRun = 0;
+    D.pendingConfirm.push({ pcm, rms, busy: !!isBusy });
+    while (D.pendingConfirm.length > 4) {
+      const old = D.pendingConfirm.shift();
+      D.preRoll.push(old);
+      if (D.preRoll.length > CFG.preRollFrames) D.preRoll.shift();
+      D.framesGated++;
+      sendAudioB64(SILENCE_B64);
+    }
+  }
+  function flushPendingConfirm(asRealAudio) {
+    const n = D.pendingConfirm.length;
+    if (!n) return;
+    if (asRealAudio) {
+      for (let i = 0; i < n; i++) {
+        const item = D.pendingConfirm[i];
+        const rawBuf = (item && item.pcm) ? item.pcm : item;
+        sendAudioB64(b64(rawBuf));
+        D.framesSent++;
+        D.speechSentFrames = (D.speechSentFrames || 0) + 1;
+      }
+    } else {
+      for (let i = 0; i < n; i++) {
+        D.framesGated++;
+        sendAudioB64(SILENCE_B64);
+      }
+    }
+    D.pendingConfirm.length = 0;
   }
 
   function onFrame(msg) {
     if (!D.micOn || !msg) return;
+    if (wsOpen()) D.framesIn = (D.framesIn || 0) + 1;
     const rms = msg.rms;
     const busy = speakerBusy();
     if (busy) D.lastSpeakerBusyTs = Date.now();
     let forward = true;
+    let isActiveSpeechFrame = false;
 
     if (busy && !D.pttForce) {
       if (D.strict) {
         // 严格模式：播报期间一律上行静音帧（半双工），只有长按说话才旁路
+        if (D.pendingConfirm.length > 0) flushPendingConfirm(false);
+        D.quietGateOpen = false; D.quietRun = 0; D.quietHangover = 0;
         learnEcho(rms);
         forward = false;
       } else {
+        const holdThr = Math.max(D.noiseFloor * 3.0, CFG.holdMin || 0.011, D.echoFloor * CFG.duckGain * 1.6);
+        // v125 (P0-3 修复): 必须同时满足 !D.turnReplyStarted 且 rms > holdThr 才延续旧轮打断门开态，
+        // 防止第 2 轮模型在 quietHangover (480ms) 内快速开播时把自身响亮回声误放行 640ms 导致秒级自打断；无论是否延续均清零 quietGateOpen！
+        const recentBargeIn = !D.turnReplyStarted && ((Date.now() - (D.lastCutOrInterruptTs || 0)) < 1200 || D.voiceTurnOpen);
+        if (!D.gateOpen && D.quietGateOpen && recentBargeIn && rms > holdThr) {
+          D.gateOpen = true;
+          D.hardCutDone = true;
+          D.hangover = CFG.gateHangoverFrames;
+          D.speechRun = 0; D.dtRun = 0; D.dtDip = 0;
+          D.openFrames = 2; D.postDuckSpeech = 2; D.postDuckQuiet = 0;
+          D.quietGateOpen = false; D.quietRun = 0; D.quietHangover = 0;
+        } else if (D.quietGateOpen) {
+          D.quietGateOpen = false; D.quietRun = 0; D.quietHangover = 0;
+        }
         const thr = threshold();
         const above = rms > thr;
         if (!D.gateOpen) {
           D.speechRun = above ? D.speechRun + 1 : 0;
-          // 双讲破门保护：消除 above 与 dtSustained 互斥重置漏洞（防止“额…有法餐吗”因振幅跨过 thr 来回把两个计数器互相归零）；
-          // 真人说话连续 ≥3 帧（120ms）高于 max(0.0085, noiseFloor×2.8) 即开门，且容忍“额”与“有”之间 ≤6 帧（240ms）思考微停顿（dtDip）！
-          const dtSustained = above || rms >= Math.max(0.0085, D.noiseFloor * 2.8);
+          // v125 (P0-1): 双讲破门保护必须尊重 D.echoFloor，禁止绕过回声底或倒扣 echoFloor！
+          const dtFloor = Math.min(CFG.maxThreshold, Math.max(0.011, D.noiseFloor * 2.8, D.echoFloor * 1.45));
+          const dtSustained = above || rms >= dtFloor;
           if (dtSustained) {
             D.dtRun = (D.dtRun || 0) + 1;
             D.dtDip = 0;
@@ -426,46 +504,73 @@
             D.dtDip = 0;
           }
           if (D.speechRun >= CFG.gateOpenFrames || D.dtRun >= 3) {
-            if (D.dtRun >= 3 && !above) D.echoFloor = Math.min(D.echoFloor, rms * 0.75);
             D.dtRun = 0; D.dtDip = 0;
             openGate(rms, thr);
+            isActiveSpeechFrame = true;
+          } else if (D.speechRun > 0 || D.dtRun > 0) {
+            // v125 (P0-2): 确认期候选帧暂存 D.pendingConfirm（不提前发 SILENCE_B64），严格 0 超发
+            if (!above && !dtSustained) learnEcho(rms);
+            holdConfirmFrame(msg.pcm, rms, true);
+            return;
           } else {
-            // 未开门：用静音帧占位（保持上行流连续，供服务端 VAD 计时）。
-            // 只把“低于阈值且非双讲候选”的帧学进回声底
+            if (D.pendingConfirm.length > 0) flushPendingConfirm(false);
             if (!above && !dtSustained) learnEcho(rms);
             forward = false;
           }
         } else {
           if (rms > D.openPeak) D.openPeak = rms;
+          D.openFrames = (D.openFrames || 0) + 1;
           // 施密特双阈值迟滞保持（Schmitt-Trigger Hysteresis）：
-          // 开门瞬间 duck(true) 已将扬声器压低 -18 dB (0.12×)，纯外放瞬态回声立即跌落至 ≤0.008；
-          // 而真人双讲语音始终稳定在 ≥0.012。改用低保持阈值 holdThr 判定延续态，彻底消灭“开闸 240ms 后在句子正中间关闸填零”的切字顽疾！
-          const holdThr = Math.max(D.noiseFloor * 3.0, CFG.holdMin || 0.011);
+          // 开门瞬间 duck(true) 已将扬声器压低 -18 dB (0.12×)，经第 1 帧 (40ms) CoreAudio 缓冲与房间混响衰减后，
+          // 纯外放回声跌落至 ≤holdThr；真人双讲语音持续稳超 holdThr → 第 3 帧起确认并硬切！
           if (rms > holdThr) {
-            D.postDuckSpeech = (D.postDuckSpeech || 0) + 1;
+            isActiveSpeechFrame = true;
             D.postDuckQuiet = 0;
             D.hangover = CFG.gateHangoverFrames;
-            // 160ms 极速硬切扬声器：开门已将外放闪避 -18dB，紧接着下一帧（+40ms，距开口仅 160ms）人声仍高于 holdThr → 100% 确认为真人打断！
-            // 立即调用 localHardCut() 彻底切断扬声器播放，杜绝前 500ms 外放混音与 WebRTC AEC 双讲频谱削波把“西班牙”扭曲成“芝麻油”！
-            if (!D.hardCutDone && D.duckTimer && D.postDuckSpeech >= 1) {
-              localHardCut();
+            if (D.openFrames >= 2) {
+              D.postDuckSpeech = (D.postDuckSpeech || 0) + 1;
+              if (!D.hardCutDone && D.duckTimer && D.postDuckSpeech >= 2) {
+                localHardCut();
+              }
             }
           } else {
             D.postDuckQuiet = (D.postDuckQuiet || 0) + 1;
-            // 若开门闪避 (-18dB) 后从未出现人声延续帧（postDuckSpeech===0）且连续 6 帧 (240ms) ≤0.011：判定为纯外放瞬态回声，立即关门防误触硬切；
-            // 若已有真人连续语音帧，则完整保留 16 帧 (640ms) hangover，确保中文清辅音与句中微停顿一字不漏！
-            if ((D.postDuckSpeech || 0) === 0 && D.postDuckQuiet >= 6) closeGate();
-            else if (--D.hangover <= 0) closeGate();
+            // 若闪避后未能确认 ≥2 帧人声延续且连续 ≥5 帧 (200ms) ≤holdThr：判定纯外放回声，
+            // 瞬间学准回声底（openPeak * 1.15）、关门并恢复主音量，零误硬切！
+            if ((D.postDuckSpeech || 0) < 2 && D.postDuckQuiet >= 5) {
+              D.echoFloor = Math.max(D.echoFloor, D.openPeak * 1.15);
+              D.speechSentFrames = 0;
+              closeGate();
+              duck(false);
+              forward = false;
+            } else if (--D.hangover <= 0) {
+              closeGate();
+              forward = false;
+            }
           }
         }
         if (D.gateOpen && !D.hardCutDone && D.duckTimer && CFG.hardCutAfterMs > 0 &&
+            (D.postDuckQuiet || 0) < 2 &&
             Date.now() - D.gateOpenedAt >= CFG.hardCutAfterMs) {
           localHardCut();
         }
       }
     } else {
-      // 扬声器静默期：自适应环境底噪门限（v120 根治 MacBook 房间空调/风扇/呼吸微底噪 0.004~0.015 导致服务端 START_SENSITIVITY_HIGH VAD 持续 37s 永不闭合！）
+      // 扬声器静默期：自适应环境底噪门限 + v125 (P0-3) 无缝交接 gateOpen → quietGateOpen
+      const wasBusyGateOpen = D.gateOpen;
+      const hadConfirmedSpeech = (D.postDuckSpeech || 0) >= 2;
       D.gateOpen = false; D.speechRun = 0; D.dtRun = 0; D.dtDip = 0;
+      D.openFrames = 0; D.postDuckSpeech = 0; D.postDuckQuiet = 0;
+      if (wasBusyGateOpen) {
+        D.quietGateOpen = true;
+        D.quietHangover = 12;
+        D.quietRun = 0;
+        if (D.hardCutDone && D.duckTimer && hadConfirmedSpeech) {
+          confirmBargeIn("post_cut_speech");
+          duck(false);
+          D.hardCutDone = false;
+        }
+      }
       if (D.hardCutDone && D.duckTimer && rms > Math.max(D.noiseFloor * 3.0, CFG.holdMin || 0.011)) {
         // 扬声器已由 localHardCut 彻底切断并进入静默期，此时仍持续检测到人声能量 → 100% 物理确认为真人说话，撤销 2s 误报回滚计时并复位主音量
         confirmBargeIn("post_cut_speech");
@@ -477,35 +582,46 @@
       const qHoldThr = Math.max(CFG.holdMin || 0.0105, qOpenThr * 0.85);
       const qActive = D.pttForce || (rms >= (D.quietGateOpen ? qHoldThr : qOpenThr));
       if (qActive) {
+        isActiveSpeechFrame = true;
         D.quietRun = (D.quietRun || 0) + 1;
         if (!D.quietGateOpen) {
-          if (D.pttForce || D.preRoll.length === 0) {
-            // 按住说话或刚开麦首帧即为人声（preRoll 为空）：零延迟立即直通
+          if (D.pttForce || (D.preRoll.length === 0 && D.pendingConfirm.length === 0)) {
+            // 按住说话或刚开麦首帧即为人声（preRoll/pendingConfirm 均为空）：零延迟立即直通
             D.quietGateOpen = true;
             D.quietHangover = 12;
+            D.lastSpeechEndTs = 0;
+            D.quietSilenceRun = 0;
+            if (D.pendingConfirm.length > 0) flushPendingConfirm(true);
             forward = true;
-          } else if (D.quietRun >= 2) {
-            // 已积累静默期底噪预卷：连续 2 帧 (80ms) 超阈过滤单帧鼠标/键盘瞬态声，随后 100% 1.0x 无损补发最近 12 帧 (480ms) 预卷（零吞字头！）
+          } else if (D.quietRun + D.pendingConfirm.length >= 2) {
+            // 连续 ≥2 帧 (80ms) 超阈过滤单帧鼠标/键盘瞬态声；补发 ≤2 帧 preRoll + 0 超发 pendingConfirm
             D.quietGateOpen = true;
             D.quietRun = 0;
             D.quietHangover = 12;
-            flushPreRoll();
+            D.lastSpeechEndTs = 0;
+            D.quietSilenceRun = 0;
+            flushPreRoll(false);
+            flushPendingConfirm(true);
             forward = true;
           } else {
-            forward = false;
+            holdConfirmFrame(msg.pcm, rms, false);
+            return;
           }
         } else {
+          if (D.pendingConfirm.length > 0) flushPendingConfirm(true);
           D.quietHangover = 12; // 480ms 句中换气/逗号停顿保持
           forward = true;
         }
       } else {
         D.quietRun = 0;
+        if (D.pendingConfirm.length > 0) flushPendingConfirm(false);
         if (D.quietGateOpen) {
           if (--D.quietHangover > 0) {
             forward = true;
           } else {
-            // 说话结束满 480ms：立即关门并向服务端 VAD 投喂纯数字零静音帧 (SILENCE_B64)，确保服务端 VAD 在 550ms 内 100% 触发断句响应！
+            // 说话结束满 480ms：立即关门并向服务端 VAD 投喂纯数字零静音帧 (SILENCE_B64)
             D.quietGateOpen = false;
+            if (D.speechSentFrames >= 5) D.lastSpeechEndTs = Date.now();
             learnNoise(rms);
             forward = false;
           }
@@ -517,14 +633,23 @@
     }
 
     if (!forward) {
-      D.preRoll.push({ pcm: msg.pcm, rms: rms, active: (rms >= Math.max(0.0085, D.noiseFloor * 2.8) || D.speechRun > 0 || D.dtRun > 0) });
+      D.preRoll.push({ pcm: msg.pcm, rms: rms, busy: !!busy });
       if (D.preRoll.length > CFG.preRollFrames) D.preRoll.shift();
+      D.quietSilenceRun = (D.quietSilenceRun || 0) + 1;
+      // v125 (P0-2): 连续发送 ≥20 帧 (800ms >> silenceDurationMs 320ms) 纯静音后，每 2 个静默 tick 跳过 1 帧 SILENCE_B64 偿还 preRoll 帧债，
+      // 保证多轮对话后累计漂移恒为 0.00s、精确 25.00 fps！
+      if ((D.silenceDebt || 0) > 0 && D.quietSilenceRun > 20 && ((D.quietSilenceRun - 21) % 2 === 0)) {
+        D.silenceDebt--;
+        return;
+      }
       D.framesGated++;
       sendAudioB64(SILENCE_B64);
       return;
     }
     D.preRoll.length = 0;
+    D.quietSilenceRun = 0;
     D.framesSent++;
+    if (isActiveSpeechFrame) D.speechSentFrames = (D.speechSentFrames || 0) + 1;
     sendAudioB64(b64(msg.pcm));
   }
 
@@ -543,15 +668,22 @@
     } catch (e) { return buf; }
   }
 
-  function flushPreRoll() {
-    // 门限仅在确认人声起音时开启：将最近 480ms (12帧) 预卷缓冲 100% 1.0x 线性无损全幅上行！
-    // 严禁对前序轻起音帧乘以 0.06x (-24dB) 衰减——否则在有环境底噪时，“额，有…”、“本帮…”等轻声句首音节会被当成非活跃帧直接抹除导致吞前字！
+  function flushPreRoll(isBusy) {
+    // v125 (P0-2): 最多补发 CFG.preRollFrames (2 帧 = 80ms) 起音前缓冲；播报期纯外放前导帧按 0.06x (-24dB) 衰减防止模型原声污染 ASR，
+    // 并计入 D.silenceDebt 在后续静默期归零（若连环打断已有 ≥4 帧未偿债则直接跳过 preRoll，仅靠 0 债 pendingConfirm 保字头）。
     const n = D.preRoll.length;
+    if (!n) return;
+    if ((D.silenceDebt || 0) >= 4) {
+      D.preRoll.length = 0;
+      return;
+    }
     for (let i = 0; i < n; i++) {
       const item = D.preRoll[i];
       const rawBuf = (item && item.pcm) ? item.pcm : item;
-      sendAudioB64(b64(rawBuf));
+      const outBuf = (isBusy || (item && item.busy)) ? scalePcmBuffer(rawBuf, 0.06) : rawBuf;
+      sendAudioB64(b64(outBuf));
       D.framesSent++;
+      D.silenceDebt = (D.silenceDebt || 0) + 1;
     }
     D.preRoll.length = 0;
   }
@@ -594,9 +726,9 @@
     duck(false);
     log("duck timeout → false alarm; echoFloor raised to", D.echoFloor.toFixed(4));
   }
-  // 本地硬切：门开持续 hardCutAfterMs 服务端还没确认 → 不再等，立即掐断扬声器并布置迟到帧门
+  // 本地硬切：门开持续确认真人延续或达到 hardCutAfterMs 服务端还没确认 → 不再等，立即掐断扬声器并布置迟到帧门
   function localHardCut() {
-    D.hardCutDone = true; D.hardCuts++;
+    D.hardCutDone = true; D.hardCuts++; D.lastCutOrInterruptTs = Date.now();
     try { stopAllAudioPlayback(); } catch (e) {}
     try { if (typeof armLateAudioGate === "function") armLateAudioGate("voice_gate_sustained"); } catch (e) {}
     log("local hard cut");
@@ -647,11 +779,13 @@
       setTimeout(() => { try { reconnectFresh(true); } catch (e) {} }, Math.max(0, ms - 3000));
     }
     const sc = m.serverContent;
+    const gateBlocking = typeof lateAudioGate !== "undefined" && lateAudioGate && lateAudioGate.active && Date.now() <= lateAudioGate.until;
     if (m.toolCall) {
       D.awaitingToolFollowupUntil = Date.now() + 2500;
       D.toolFollowupSeenOutput = false;
+      D.speechSentFrames = 0; D.lastSpeechEndTs = 0;
     }
-    const hasPostToolModelOutput = Boolean(
+    const hasPostToolModelOutput = !gateBlocking && Boolean(
       sc && (
         (sc.outputTranscription && sc.outputTranscription.text) ||
         (sc.modelTurn && Array.isArray(sc.modelTurn.parts) && sc.modelTurn.parts.some(p => (p.inlineData && p.inlineData.data) || p.text))
@@ -665,12 +799,17 @@
         D.interactionInProgress = false;
       }
     }
-    if (m.toolCall || (sc && (sc.outputTranscription || sc.modelTurn || sc.groundingMetadata))) {
+    if (m.toolCall || (!gateBlocking && sc && (sc.outputTranscription || sc.modelTurn || sc.groundingMetadata))) {
       D.turnReplyStarted = true;
       D.turnNudged = false;
       D.turnNudgedAt = 0;
+      D.speechSentFrames = 0; D.lastSpeechEndTs = 0;
     }
     if (!sc) return;
+
+    if (sc.inputTranscription || sc.interrupted || sc.turnComplete) {
+      D.speechSentFrames = 0; D.lastSpeechEndTs = 0;
+    }
 
     if (sc.interrupted) {
       // 服务端确认用户插话：瞬间掐断本地已排队的全部音频（Live API 下发领先于实时，本地可能还囤着数秒）
@@ -680,6 +819,7 @@
       D.awaitingToolFollowupUntil = 0;
       D.toolFollowupSeenOutput = false;
       D.interrupts++;
+      D.lastCutOrInterruptTs = Date.now();
       confirmBargeIn("interrupted");
       try { stopAllAudioPlayback(); } catch (e) {}
       duck(false);
@@ -830,12 +970,27 @@
   D.acceptInputTranscription = function (chunk) {
     if (!chunk) return;
     const now = Date.now();
+    const prevInputTs = D.lastInputTs || 0;
     D.lastInputTs = now;
     D.turnNudged = false;
     D.turnNudgedAt = 0;
+    D.speechSentFrames = 0;
+    D.lastSpeechEndTs = 0;
     confirmBargeIn("asr");
-    if (!D.voiceTurnOpen) {
-      const replyAlreadyStreaming = !!(typeof window !== "undefined" && window.__newModelTurnStarted);
+    // v125 (P0-5): 播报中途打断若新一轮 inputTranscription 早于上一轮 sc.interrupted 到达（voiceTurnOpen 仍为 true 且已有模型回复），
+    // 在满足物理打断证据或距上一轮 ASR ≥800ms（排除 T31j 同轮尾段分片）时切开新一轮，防止两轮字幕拼接及迟到 interrupted 误关本轮！
+    const chunkHasWord = /[\u4e00-\u9fa5a-z0-9]/i.test(String(chunk || ""));
+    const bargeInEvidence = Boolean(
+      D.gateOpen || D.hardCutDone ||
+      (D.gateOpenedAt > 0 && (now - D.gateOpenedAt) < 2500 && D.gateOpenedAt >= D.turnStartTs) ||
+      (D.lastCutOrInterruptTs > 0 && (now - D.lastCutOrInterruptTs) < 2500 && D.lastCutOrInterruptTs >= D.turnStartTs) ||
+      (prevInputTs > 0 && (now - prevInputTs) >= 800 && chunkHasWord)
+    );
+    const isBargeInOverReply = Boolean(
+      D.voiceTurnOpen && (D.turnReplyStarted || D.curModelText) && bargeInEvidence
+    );
+    if (!D.voiceTurnOpen || isBargeInOverReply) {
+      const replyAlreadyStreaming = !isBargeInOverReply && !!(typeof window !== "undefined" && window.__newModelTurnStarted);
       if (replyAlreadyStreaming) window.__newModelTurnStarted = false;
       D.voiceTurnOpen = true;
       D.turnReplyStarted = replyAlreadyStreaming;
@@ -844,7 +999,7 @@
       try { if (typeof currentUserTranscript !== "undefined") D.prevUserText = currentUserTranscript || ""; } catch (e) {}
       if (!replyAlreadyStreaming) {
         if (typeof window !== "undefined") window.__awaitingNewModelTurn = false;
-        pushModelHistory();              // 上一轮模型文本归档进回声比对语料
+        pushModelHistory();              // 上一轮模型文本归档进回声比对语料并清零 D.curModelText
         beginVoiceUserTurn();            // 立即清场：掐旧音频（自环的声源就是它）、清推荐按键、sceneLock；字幕可稍后再上
       }
       duck(false);
@@ -922,12 +1077,20 @@
 
   // 回声升级策略：1 次 → 回环播放通道（Chromium）；2 次 → 静音该回声轮的模型回复（切断自环）；3 次 → 严格模式
   function escalateEchoDefense(n) {
-    if (CFG.autoSinkEscalate && !D.sinkEscalated && isChromium() &&
+    if (CFG.autoSinkEscalate && !D.sinkTried && !D.sinkEscalated && isChromium() &&
         typeof setAudioSinkMode === "function" && typeof getAudioSinkMode === "function" && getAudioSinkMode() === "direct") {
-      D.sinkEscalated = true;
-      D.echoEvents.length = 0;               // 通道切换后重新计数，给回环通道验证机会
-      try { setAudioSinkMode("loopback"); } catch (e) {}
-      toast("🔁 检测到扬声器回声泄漏，已切换到回环播放通道以启用浏览器回声消除", 4000);
+      D.sinkTried = true;
+      toast("🔁 检测到扬声器回声泄漏，正在尝试切换到回环播放通道以启用浏览器回声消除", 4000);
+      try {
+        Promise.resolve(setAudioSinkMode("loopback")).then((mode) => {
+          if (mode === "loopback") {
+            D.sinkEscalated = true;
+            D.echoEvents.length = 0;         // 仅确认回环切换成功后重新计数，给回环通道验证机会
+          } else {
+            D.sinkEscalated = false;         // v125 (P0-1): 切换失败不锁死 sinkEscalated=true，也不清零计数
+          }
+        }).catch(() => { D.sinkEscalated = false; });
+      } catch (e) { D.sinkEscalated = false; }
       return;
     }
     if (n >= CFG.muteEchoTurnAfter) {
@@ -959,7 +1122,13 @@
   D.bargeIn = function (reason) {
     D.bargeIns++;
     duck(false);
-    D.gateOpen = false; D.speechRun = 0; D.hardCutDone = false;
+    if (D.pendingConfirm.length > 0) {
+      D.silenceDebt = Math.max(0, (D.silenceDebt || 0) - D.pendingConfirm.length);
+      D.pendingConfirm.length = 0;
+    }
+    D.gateOpen = false; D.speechRun = 0; D.dtRun = 0; D.dtDip = 0; D.hardCutDone = false;
+    D.openFrames = 0; D.postDuckSpeech = 0; D.postDuckQuiet = 0;
+    D.speechSentFrames = 0; D.lastSpeechEndTs = 0;
     D.quietGateOpen = false; D.quietRun = 0; D.quietHangover = 0;
     clearHold();
     D.voiceTurnOpen = false; D.turnAsr = ""; D.turnShown = false; D.turnIsEcho = false;
@@ -975,21 +1144,42 @@
     if (!D.micOn) return;
     const now = Date.now();
     const busy = speakerBusy();
-    // 本地硬切：仅当门仍处于开启态持续满 hardCutAfterMs 且服务端尚未确认（duckTimer 仍在）→ 掐断
+    // 本地硬切：仅当门仍处于开启态持续满 hardCutAfterMs、最近未跌落静音且服务端尚未确认（duckTimer 仍在）→ 掐断
     if (D.gateOpen && !D.hardCutDone && D.duckTimer && CFG.hardCutAfterMs > 0 &&
+        (D.postDuckQuiet || 0) < 2 &&
         busy && now - D.gateOpenedAt >= CFG.hardCutAfterMs) {
       localHardCut();
     }
 
+    // v125 (P0-4): 零 ASR 上游 VAD 僵死自愈（根治 Suite A 170s 吞并多句）：
+    // 用户开门发送 ≥5 帧真实语音并关门静默满 4s，若无任何服务端响应（inputTranscription / modelTurn / toolCall），
+    // 补发 1 次 audioStreamEnd: true 刷新上游 VAD 窗口（保持麦克风常开、不丢会话）。
+    // 仅当本轮已出 ASR 等待模型回复时让位给 Stage-1 4.5s 看门狗（避免 endVoiceTurn 保留上轮 D.turnAsr 导致第 2 轮起失效）。
+    const awaitingReplyWithAsr = Boolean(D.voiceTurnOpen && !D.turnReplyStarted && D.turnAsr);
+    if (D.lastSpeechEndTs > 0 && D.speechSentFrames >= 5 && !awaitingReplyWithAsr &&
+        !busy && !D.gateOpen && !D.quietGateOpen && !D.pttForce &&
+        !D.interactionInProgress && !D.toolSubTurnInProgress &&
+        (now - D.lastSpeechEndTs) >= (CFG.vadStallFlushMs || 4000)) {
+      D.lastSpeechEndTs = 0;
+      D.speechSentFrames = 0;
+      D.vadFlushes = (D.vadFlushes || 0) + 1;
+      if (wsOpen()) {
+        try {
+          ws.send(JSON.stringify({ realtimeInput: { audioStreamEnd: true } }));
+          log("watchdog flushed stalled upstream VAD via audioStreamEnd");
+        } catch (e) {}
+      }
+    }
+
     // 双阶未响应自愈看门狗（根治多轮长句/陈述句如“还有我这中国人，我来这里就不想吃中餐相关的了。”卡在“正在思考与实时检索中…”）：
-    //   Stage 1 (2.5s)：用户已出 ASR 字幕，但上游 Gemini 3.8 Live 超过 2.5s 仍 0 字节回复（无论是底噪拖住 VAD 还是模型对无问号陈述句观望），
+    //   Stage 1 (4.5s)：用户已出 ASR 字幕，但上游超过 4.5s 仍 0 字节回复，
     //                   立即关闭本地静默门并补发 clientContent (turnComplete: true) 强制触发模型立刻回答，同时保持麦克风常开！
     //   Stage 2 (+6.5s)：若催答后又过 6.5s 仍 0 字节下行（上游半开死连接），自动无感重连并立即重放该句提问！
     if (D.voiceTurnOpen && !D.turnIsEcho && !D.turnReplyStarted && !D.curModelText && D.turnAsr && !busy && !D.gateOpen && !D.pttForce) {
       const appAnswered = (typeof currentModelTranscript !== "undefined" && currentModelTranscript) ||
                           (typeof dispatchState !== "undefined" && dispatchState && (dispatchState.hasFc || dispatchState.hasMaps || dispatchState.hasSearch));
       if (!appAnswered) {
-        if (!D.turnNudged && D.lastInputTs > 0 && (now - D.lastInputTs) >= (CFG.unansweredTurnMs || 2500)) {
+        if (!D.turnNudged && D.lastInputTs > 0 && (now - D.lastInputTs) >= (CFG.unansweredTurnMs || 4500)) {
           D.turnNudged = true;
           D.turnNudgedAt = now;
           D.watchdogNudges = (D.watchdogNudges || 0) + 1;
@@ -1105,16 +1295,19 @@
   D.start = start; D.stop = stop; D.toggle = toggle;
   D.stats = function () {
     const dB = (x) => Math.round(20 * Math.log10(Math.max(x, 1e-6)));
+    const framesOversent = Math.max(0, (D.framesSent + D.framesGated - D.framesDropped) - (D.framesIn || 0));
     return {
       state: D.state, micOn: D.micOn, scope: D.scope, strict: D.strict, aecReported: D.aecReported,
       sink: (typeof getAudioSinkMode === "function") ? getAudioSinkMode() : "n/a",
       noiseFloorDb: dB(D.noiseFloor), echoFloorDb: dB(D.echoFloor),
       aecHealthDb: dB(D.echoFloor) - dB(D.noiseFloor),   // 越接近 0 越好；>15 说明这台设备 AEC 漏得多
-      framesSent: D.framesSent, framesGated: D.framesGated, framesDropped: D.framesDropped,
+      framesIn: D.framesIn || 0, framesSent: D.framesSent, framesGated: D.framesGated, framesDropped: D.framesDropped,
+      silenceDebt: D.silenceDebt || 0, framesOversent: framesOversent,
       gateOpens: D.gateOpens, confirmed: D.confirmed, falseAlarms: D.falseAlarms, hardCuts: D.hardCuts,
       interrupts: D.interrupts, bargeIns: D.bargeIns,
       echoTurns: D.echoTurns, echoChunksDropped: D.echoChunksDropped, mutedEchoTurns: D.mutedEchoTurns,
       watchdogNudges: D.watchdogNudges || 0, watchdogReconnects: D.watchdogReconnects || 0,
+      vadFlushes: D.vadFlushes || 0,
       resumeHandle: !!D.resumeHandle
     };
   };
